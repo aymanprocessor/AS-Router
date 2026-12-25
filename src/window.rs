@@ -438,7 +438,11 @@ impl Window {
             });
         });
         if !state.can_add() {
-            draw_note(ui, OFF_NOTE);
+            draw_note(
+                ui,
+                "The router takes new addresses only while the list is on. \
+                 Choose Allow listed or Deny listed above first.",
+            );
         }
         match added {
             Some(Ok(mac)) => self.add(mac),
