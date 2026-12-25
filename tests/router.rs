@@ -4,6 +4,7 @@ use std::net::TcpListener;
 use std::time::Duration;
 
 use fake::{Behavior, Fake, PASSWORD, USER};
+use router_mac::allow::{self, Outcome, Plan, Step};
 use router_mac::guard::Verdict;
 use router_mac::mac::Mac;
 use router_mac::router::{Change, Mode, Router, RouterError, State, parse_address};
@@ -93,32 +94,117 @@ fn duplicate_is_refused() {
 }
 
 #[test]
-fn nothing_is_added_while_the_list_is_off() {
-    let fake = Fake::start(0, Behavior::Normal, 0, &[]);
+fn addresses_are_added_while_the_list_is_off() {
+    let fake = Fake::start(0, Behavior::Normal, 0, &[SECOND]);
     let router = connect(&fake, PASSWORD);
-    assert!(matches!(
-        add(&router, mac(FIRST)),
-        Err(RouterError::Refused(_))
-    ));
-    assert!(fake.inner().posts.is_empty());
+    let state = add(&router, mac(FIRST)).unwrap();
+    assert_eq!(
+        (state.mode, state.list),
+        (Mode::Off, vec![mac(SECOND), mac(FIRST)])
+    );
+}
+
+/// The fake router has FIRST and SECOND on its Wi-Fi.
+fn plan(seen: Mode, listed: &[&str], add: &[&str], without: &[&str]) -> Plan {
+    let macs = |list: &[&str]| list.iter().map(|text| mac(text)).collect();
+    Plan {
+        seen,
+        listed: macs(listed),
+        add: macs(add),
+        without: macs(without),
+    }
+}
+
+fn allow(fake: &Fake, plan: &Plan, own: &[Mac]) -> (Outcome, Vec<Step>) {
+    let mut steps = Vec::new();
+    let router = connect(fake, PASSWORD);
+    let outcome = allow::run(&router, plan, own, |step| steps.push(step)).unwrap();
+    (outcome, steps)
 }
 
 #[test]
-fn adding_while_off_can_be_tried() {
-    for (behavior, takes_it) in [(Behavior::AddsWhileOff, true), (Behavior::Normal, false)] {
-        let fake = Fake::start(0, behavior, 0, &[SECOND]);
-        let mut router = connect(&fake, PASSWORD);
-        router.adds_while_off = true;
-        let result = add(&router, mac(FIRST));
-        if takes_it {
-            assert_eq!(result.unwrap().list, [mac(SECOND), mac(FIRST)]);
-        } else {
-            assert_eq!(result, Err(RouterError::NotConfirmed));
-        }
-        // It was sent once, and the list is still off.
-        assert_eq!(fake.inner().posts.len(), 1);
-        assert_eq!(fake.inner().mode, 0);
+fn allow_is_turned_on_after_every_device_is_listed() {
+    for behavior in [Behavior::Normal, Behavior::GoneAfterChange] {
+        let fake = Fake::start(0, behavior, 0, &[]);
+        let plan = plan(Mode::Off, &[], &[FIRST, SECOND], &[]);
+        let (outcome, steps) = allow(&fake, &plan, &[]);
+        let Outcome::Done(state) = outcome else {
+            panic!("{outcome:?}")
+        };
+        assert_eq!(state.mode, Mode::AllowListed);
+        assert_eq!(state.list, [mac(FIRST), mac(SECOND)]);
+        let first = Step::Add(mac(FIRST), 1, 2);
+        assert_eq!(steps, [first, Step::Add(mac(SECOND), 2, 2), Step::TurnOn]);
+        let inner = fake.inner();
+        assert_eq!(inner.posts.len(), 3);
+        assert!(
+            inner.posts[2].contains("setFilterMode"),
+            "{}",
+            inner.posts[2]
+        );
     }
+}
+
+#[test]
+fn denied_mode_is_turned_off_before_adding() {
+    let fake = Fake::start(0, Behavior::Normal, 2, &[FIRST]);
+    let plan = plan(Mode::DenyListed, &[FIRST], &[SECOND], &[]);
+    let (outcome, steps) = allow(&fake, &plan, &[]);
+    assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
+    let second = Step::Add(mac(SECOND), 1, 1);
+    assert_eq!(steps, [Step::TurnOff, second, Step::TurnOn]);
+}
+
+#[test]
+fn this_computer_is_always_allowed() {
+    let fake = Fake::start(0, Behavior::Normal, 0, &[]);
+    let plan = plan(Mode::Off, &[], &[], &[FIRST, SECOND]);
+    let (outcome, _) = allow(&fake, &plan, &[mac(FIRST)]);
+    let Outcome::Done(state) = outcome else {
+        panic!("{outcome:?}")
+    };
+    assert_eq!(state.list, [mac(FIRST)]);
+}
+
+#[test]
+fn unseen_changes_stop_allow() {
+    for plan in [
+        // SECOND came after the user chose.
+        plan(Mode::Off, &[FIRST], &[], &[]),
+        plan(Mode::Off, &[], &[FIRST, SECOND], &[]),
+        plan(Mode::DenyListed, &[FIRST], &[SECOND], &[]),
+    ] {
+        let fake = Fake::start(0, Behavior::Normal, 0, &[FIRST]);
+        let (outcome, steps) = allow(&fake, &plan, &[]);
+        assert!(matches!(outcome, Outcome::Changed(_)), "{outcome:?}");
+        assert!(steps.is_empty() && fake.inner().posts.is_empty());
+    }
+}
+
+#[test]
+fn failed_add_stops_allow() {
+    let fake = Fake::start(0, Behavior::IgnoreChanges, 0, &[]);
+    let plan = plan(Mode::Off, &[], &[FIRST, SECOND], &[]);
+    let (outcome, _) = allow(&fake, &plan, &[]);
+    let step = Step::Add(mac(FIRST), 1, 2);
+    let error = RouterError::NotConfirmed;
+    assert_eq!(outcome, Outcome::Stopped { step, error });
+    let inner = fake.inner();
+    assert_eq!((inner.posts.len(), inner.mode), (1, 0));
+}
+
+#[test]
+fn allow_reports_its_steps_through_the_worker() {
+    let fake = Fake::start(0, Behavior::Normal, 0, &[FIRST]);
+    let worker = Worker::start_with(|| {}, || Ok(Vec::new()));
+    worker.send(login(&fake));
+    worker.replies.recv().unwrap();
+    worker.send(Request::Allow(plan(Mode::Off, &[FIRST], &[SECOND], &[])));
+    let replies: Vec<_> = worker.replies.iter().take(3).collect();
+    let second = Step::Add(mac(SECOND), 1, 1);
+    assert_eq!(replies[0], Reply::Progress(second));
+    assert_eq!(replies[1], Reply::Progress(Step::TurnOn));
+    assert!(matches!(replies[2], Reply::Allow(Outcome::Done(_))));
 }
 
 #[test]

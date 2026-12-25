@@ -11,8 +11,9 @@ use eframe::egui::{
     vec2,
 };
 
+use crate::allow::{Outcome, Plan, Step};
 use crate::arabic;
-use crate::guard::Verdict;
+use crate::guard::{self, Verdict};
 use crate::login::{self, Login};
 use crate::mac::Mac;
 use crate::names::{MAX_LENGTH, Names};
@@ -75,6 +76,8 @@ pub fn show() -> Result<()> {
                 waiting: None,
                 message: None,
                 dialog: None,
+                allow: None,
+                step: None,
                 rename: None,
                 names: Names::default(),
                 saves_password: false,
@@ -115,6 +118,92 @@ struct Dialog {
     request: Option<Request>,
 }
 
+/// The question which devices can use the Wi-Fi, before "Allow listed" is turned on.
+struct AllowDialog {
+    seen: Mode,
+    listed: Vec<Mac>,
+    choices: Vec<Choice>,
+    /// Whether the router showed something new after the user had chosen.
+    is_repeated: bool,
+}
+
+struct Choice {
+    device: Device,
+    kind: ChoiceKind,
+    is_chosen: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ChoiceKind {
+    /// On the Wi-Fi, and not in the list.
+    New,
+    /// The user cannot leave it out.
+    ThisComputer,
+    Listed,
+}
+
+impl AllowDialog {
+    /// `own` has the addresses of this computer. The devices in `without` are not chosen.
+    fn new(state: &State, own: &[Mac], without: &[Mac]) -> Self {
+        let device = |mac: Mac, name: &str| {
+            let known = state.devices.iter().find(|device| device.mac == mac);
+            known.cloned().unwrap_or(Device {
+                name: name.to_owned(),
+                ip: String::new(),
+                mac,
+                is_wireless: false,
+            })
+        };
+        let mut choices = Vec::new();
+        for mac in own.iter().filter(|mac| !state.list.contains(mac)) {
+            choices.push(Choice {
+                device: device(*mac, "This computer"),
+                kind: ChoiceKind::ThisComputer,
+                is_chosen: true,
+            });
+        }
+        for device in state.devices.iter().filter(|device| device.is_wireless) {
+            if !state.list.contains(&device.mac) && !own.contains(&device.mac) {
+                choices.push(Choice {
+                    device: device.clone(),
+                    kind: ChoiceKind::New,
+                    is_chosen: !without.contains(&device.mac),
+                });
+            }
+        }
+        for mac in &state.list {
+            choices.push(Choice {
+                device: device(*mac, "Not connected now"),
+                kind: ChoiceKind::Listed,
+                is_chosen: true,
+            });
+        }
+        Self {
+            seen: state.mode,
+            listed: state.list.clone(),
+            choices,
+            is_repeated: false,
+        }
+    }
+
+    fn plan(&self) -> Plan {
+        let macs = |is_chosen: bool| {
+            let choices = self.choices.iter();
+            choices
+                .filter(|choice| choice.kind != ChoiceKind::Listed)
+                .filter(|choice| choice.is_chosen == is_chosen)
+                .map(|choice| choice.device.mac)
+                .collect()
+        };
+        Plan {
+            seen: self.seen,
+            listed: self.listed.clone(),
+            add: macs(true),
+            without: macs(false),
+        }
+    }
+}
+
 /// The question for the name of a device.
 struct Rename {
     mac: Mac,
@@ -142,6 +231,9 @@ struct Window {
     /// The result of the last request, and whether it worked.
     message: Option<(bool, String)>,
     dialog: Option<Dialog>,
+    allow: Option<AllowDialog>,
+    /// What the router does now, while it gets several changes.
+    step: Option<Step>,
     rename: Option<Rename>,
     names: Names,
     /// Whether Windows keeps the password after the next login.
@@ -204,6 +296,7 @@ impl eframe::App for Window {
         });
         self.draw_dialog(ui);
         self.draw_rename(ui);
+        self.draw_allow(ui);
         draw_window_buttons(ui, window);
         // Last, so that the edge wins over what touches it.
         resize_window(ui, window);
@@ -247,8 +340,16 @@ impl Window {
         let Ok(reply) = self.worker.replies.try_recv() else {
             return;
         };
+        if let Reply::Progress(step) = reply {
+            // The answer is still to come.
+            self.step = Some(step);
+            return;
+        }
+        self.step = None;
         let request = self.waiting.take();
         match reply {
+            Reply::Progress(_) => {}
+            Reply::Allow(outcome) => self.receive_allow(ui, request, outcome),
             Reply::Done(state) => {
                 self.set_state(state);
                 let done = match request {
@@ -298,6 +399,69 @@ impl Window {
                 self.message = Some((false, error.to_string()));
             }
         }
+    }
+
+    fn receive_allow(&mut self, ui: &Ui, request: Option<Request>, outcome: Outcome) {
+        let Some(Request::Allow(plan)) = request else {
+            return;
+        };
+        match outcome {
+            Outcome::Done(state) => {
+                let count = state.list.len();
+                self.set_state(state);
+                let devices = if count == 1 { "device" } else { "devices" };
+                let text =
+                    format!("Allow listed is on. Only the {count} listed {devices} can connect.");
+                self.message = Some((true, text));
+            }
+            Outcome::Changed(state) => {
+                self.set_state(state);
+                self.ask_allow(&plan.without);
+                if let Some(dialog) = &mut self.allow {
+                    dialog.is_repeated = true;
+                }
+            }
+            Outcome::Stopped { step, error } => {
+                if matches!(error, RouterError::WrongPassword | RouterError::LoggedOut) {
+                    self.state = None;
+                    self.open(ui, Page::Connection);
+                }
+                self.is_stale = true;
+                let text = match step {
+                    Step::TurnOff | Step::TurnOn => error.to_string(),
+                    Step::Add(mac, ..) => {
+                        let name = self.name_of(mac);
+                        let off = if plan.seen == Mode::DenyListed {
+                            " The mode is Off now."
+                        } else {
+                            ""
+                        };
+                        format!("Allow listed was not turned on. Stopped at {name}: {error}{off}")
+                    }
+                };
+                self.message = Some((false, text));
+            }
+        }
+    }
+
+    /// Opens the question for "Allow listed". The devices in `without` are not chosen.
+    fn ask_allow(&mut self, without: &[Mac]) {
+        let Some(state) = &self.state else { return };
+        match guard::wifi_macs() {
+            Ok(own) => self.allow = Some(AllowDialog::new(state, &own, without)),
+            Err(error) => self.message = Some((false, format!("{error:#}."))),
+        }
+    }
+
+    /// The name of the user, or the one from the router, or the address.
+    fn name_of(&self, mac: Mac) -> String {
+        if let Some(name) = self.names.get(mac) {
+            return name.to_owned();
+        }
+        let mut devices = self.state.iter().flat_map(|state| &state.devices);
+        devices
+            .find(|device| device.mac == mac && !device.name.is_empty())
+            .map_or(mac.to_string(), |device| device.name.clone())
     }
 
     /// Fills in what Windows keeps. It is sent only when the user clicks Connect, because another
@@ -390,7 +554,21 @@ impl Window {
                 }
             });
         });
-        if matches!(self.waiting, Some(Request::Change { .. })) {
+        if let Some(step) = self.step {
+            let text = match step {
+                Step::TurnOff => "Turning the list off, so that no device is denied.".to_owned(),
+                Step::Add(mac, number, count) => {
+                    format!("Adding {number} of {count}: {}", self.name_of(mac))
+                }
+                Step::TurnOn => "Turning on Allow listed.".to_owned(),
+            };
+            ui.add_space(6.0);
+            draw_line(ui, &text, theme::bold(14.0), theme::TEXT);
+        }
+        if matches!(
+            self.waiting,
+            Some(Request::Change { .. } | Request::Allow(_))
+        ) {
             draw_note(
                 ui,
                 "Waiting for the router. It restarts its Wi-Fi after a change, \
@@ -413,9 +591,6 @@ impl Window {
         let Some(state) = self.state.clone() else {
             return self.draw_not_connected(ui);
         };
-        if !state.can_add() {
-            draw_note(ui, OFF_NOTE);
-        }
         if state.devices.is_empty() {
             return draw_note(ui, "The router shows no devices.");
         }
@@ -446,9 +621,8 @@ impl Window {
                             ui.label(text);
                             return;
                         }
-                        let can_add = state.can_add() && is_free;
                         ui.push_id(device.mac, |ui| {
-                            if draw_button(ui, "Add", ButtonKind::Main, can_add) {
+                            if draw_button(ui, "Add", ButtonKind::Main, is_free) {
                                 chosen = Some(device.mac);
                             }
                         });
@@ -483,14 +657,18 @@ impl Window {
             });
         });
         if mode != state.mode {
-            self.send_change(Change::SetMode(mode));
+            if mode == Mode::AllowListed {
+                self.ask_allow(&[]);
+            } else {
+                self.send_change(Change::SetMode(mode));
+            }
         }
 
         let mut added = None;
         draw_group(ui, "Add an address", |ui| {
             let description = "Such as AA:BB:CC:DD:EE:F0";
             draw_row(ui, "MAC address", description, |ui| {
-                let is_ready = is_free && state.can_add() && !self.new_mac.trim().is_empty();
+                let is_ready = is_free && !self.new_mac.trim().is_empty();
                 let is_clicked = draw_button(ui, "Add", ButtonKind::Main, is_ready);
                 let is_entered = draw_field(ui, &mut self.new_mac, "");
                 if is_clicked || (is_entered && is_ready) {
@@ -498,13 +676,6 @@ impl Window {
                 }
             });
         });
-        if !state.can_add() {
-            draw_note(
-                ui,
-                "The router takes new addresses only while the list is on. \
-                 Choose Allow listed or Deny listed above first.",
-            );
-        }
         match added {
             Some(Ok(mac)) => self.send_change(Change::Add(mac)),
             Some(Err(error)) => self.message = Some((false, format!("{error}."))),
@@ -685,6 +856,57 @@ impl Window {
         });
     }
 
+    fn draw_allow(&mut self, ui: &Ui) {
+        let Some(dialog) = &mut self.allow else {
+            return;
+        };
+        let names = &self.names;
+        let modal = Modal::new(Id::unique("allow")).frame(dialog_frame(ui));
+        // Some(true) is yes.
+        let response = modal.show(ui.ctx(), |ui| {
+            ui.set_width(460.0);
+            let title = RichText::new("Who can use the Wi-Fi?").font(theme::bold(18.0));
+            ui.label(title.color(theme::TEXT));
+            ui.add_space(6.0);
+            if dialog.is_repeated {
+                let text = "The devices or the list changed meanwhile. Look at them again.";
+                ui.colored_label(theme::ERROR, text);
+            }
+            let text = "Only these devices can connect afterwards. A device that is not \
+                        connected now must be added later.";
+            ui.label(RichText::new(text).color(theme::MUTED));
+            ui.add_space(8.0);
+            ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for choice in &mut dialog.choices {
+                    draw_choice(ui, choice, names, dialog.seen);
+                }
+            });
+            ui.add_space(14.0);
+            let mut answer = None;
+            let is_ready = dialog.choices.iter().any(|choice| choice.is_chosen);
+            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                if draw_button(ui, "Turn on Allow listed", ButtonKind::Main, is_ready) {
+                    answer = Some(true);
+                }
+                if draw_button(ui, "Cancel", ButtonKind::Normal, true) {
+                    answer = Some(false);
+                }
+            });
+            answer
+        });
+        let answer = match response.inner {
+            None if response.should_close() => Some(false),
+            answer => answer,
+        };
+        if let Some(is_yes) = answer
+            && let Some(dialog) = self.allow.take()
+            && is_yes
+        {
+            self.send(Request::Allow(dialog.plan()));
+        }
+    }
+
     fn draw_rename(&mut self, ui: &Ui) {
         let Some(rename) = &mut self.rename else {
             return;
@@ -783,9 +1005,6 @@ fn dialog_frame(ui: &Ui) -> Frame {
         .inner_margin(22)
 }
 
-const OFF_NOTE: &str = "The router takes new addresses only while the list is on. \
-                        Choose Allow listed or Deny listed on the page Access list first.";
-
 fn blocked(text: String) -> Dialog {
     Dialog {
         title: "Not changed".to_owned(),
@@ -882,6 +1101,63 @@ fn draw_text(
     let right = left_center.x + line.width(&painter).min(width);
     let top = left_center.y - line.height() / 2.0;
     line.draw(&painter, pos2(right, top), color);
+}
+
+/// Draws a device with its check box. A click anywhere on the line changes it.
+fn draw_choice(ui: &mut Ui, choice: &mut Choice, names: &Names, seen: Mode) {
+    let size = vec2(ui.available_width(), 46.0);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let id = ui.scope_id().with(("choice", choice.device.mac));
+    let is_free = choice.kind == ChoiceKind::New;
+    let sense = if is_free {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let line = ui.interact(rect, id, sense);
+    if line.clicked() {
+        choice.is_chosen = !choice.is_chosen;
+    }
+    if is_free {
+        line.on_hover_cursor(CursorIcon::PointingHand);
+    }
+    let mac = choice.device.mac;
+    let (note, color) = match choice.kind {
+        ChoiceKind::ThisComputer => ("This computer", theme::SUCCESS),
+        ChoiceKind::Listed if seen == Mode::DenyListed => {
+            ("Denied until now, will be allowed", theme::ERROR)
+        }
+        ChoiceKind::Listed => ("In the list", theme::SUCCESS),
+        ChoiceKind::New if mac.is_random() => ("Its address can change", theme::MUTED),
+        ChoiceKind::New => ("", theme::MUTED),
+    };
+    let small = FontId::proportional(12.0);
+    let note = ui.painter().text(
+        rect.right_center() - vec2(12.0, 0.0),
+        Align2::RIGHT_CENTER,
+        note,
+        small.clone(),
+        color,
+    );
+    let box_rect = Rect::from_center_size(rect.left_center() + vec2(12.0, 0.0), Vec2::splat(20.0));
+    ui.scope_builder(UiBuilder::new().max_rect(box_rect), |ui| {
+        ui.add_enabled_ui(is_free, |ui| {
+            ui.checkbox(&mut choice.is_chosen, "");
+        });
+    });
+    let left = rect.left_center() + vec2(34.0, 0.0);
+    let width = note.left() - left.x - 12.0;
+    let router_name = device_name(&choice.device);
+    let own_name = names.get(mac);
+    let name = own_name.unwrap_or(router_name);
+    let up = vec2(0.0, -9.0);
+    draw_text(ui, left + up, width, name, theme::bold(14.0), theme::TEXT);
+    let mac = mac.to_string();
+    draw_text(ui, left - up, 130.0, &mac, small.clone(), theme::MUTED);
+    if own_name.is_some_and(|name| name != router_name) {
+        let left = left - up + vec2(134.0, 0.0);
+        draw_text(ui, left, width - 134.0, router_name, small, theme::MUTED);
+    }
 }
 
 /// Draws one line in a dialog.
@@ -1294,5 +1570,34 @@ mod tests {
         frame(&mut password, vec![], false);
         frame(&mut password, vec![undo()], false);
         assert_eq!(password, "");
+    }
+
+    #[test]
+    fn allow_dialog_chooses_every_wifi_device() {
+        let mac = |last: u8| format!("0200000000{last:02X}").parse::<Mac>().unwrap();
+        let device = |last, is_wireless| Device {
+            name: String::new(),
+            ip: String::new(),
+            mac: mac(last),
+            is_wireless,
+        };
+        let state = State {
+            mode: Mode::Off,
+            list: vec![mac(3)],
+            devices: vec![
+                device(1, true),
+                device(2, true),
+                device(3, true),
+                device(4, false),
+                device(5, true),
+            ],
+        };
+        // This computer is 5, and the user left out 2 before.
+        let dialog = AllowDialog::new(&state, &[mac(5)], &[mac(2)]);
+        let plan = dialog.plan();
+        assert_eq!(plan.add, [mac(5), mac(1)]);
+        assert_eq!(plan.without, [mac(2)]);
+        assert_eq!(plan.listed, [mac(3)]);
+        assert_eq!(dialog.choices.len(), 4);
     }
 }

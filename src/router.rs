@@ -62,13 +62,6 @@ pub struct State {
     pub devices: Vec<Device>,
 }
 
-impl State {
-    /// The page of the router takes no address while the list is off.
-    pub fn can_add(&self) -> bool {
-        self.mode != Mode::Off
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Change {
     Add(Mac),
@@ -123,7 +116,7 @@ impl fmt::Display for RouterError {
 
 impl std::error::Error for RouterError {}
 
-type Result<T> = std::result::Result<T, RouterError>;
+pub type Result<T> = std::result::Result<T, RouterError>;
 
 /// Reads an address such as `192.168.1.1`, with or without a port. The password goes there
 /// without encryption, so only addresses of a home network are accepted.
@@ -154,9 +147,6 @@ pub struct Router {
     authorization: String,
     /// The time between two checks of a change.
     pub check_delay: Duration,
-    /// Whether to send new addresses while the list is off. The page of the DSL-224 does not offer
-    /// that, and it is not known whether the router takes them.
-    pub adds_while_off: bool,
 }
 
 impl Router {
@@ -177,7 +167,6 @@ impl Router {
             address,
             authorization: format!("Basic {}", base64(format!("{user}:{password}").as_bytes())),
             check_delay: Duration::from_secs(2),
-            adds_while_off: false,
         })
     }
 
@@ -202,15 +191,30 @@ impl Router {
         Ok(Snapshot { state, page })
     }
 
+    /// Like `read()`, but waits while the router does not answer as usual. After a change its Wi-Fi
+    /// restarts, and this computer can be on it.
+    pub fn read_after_change(&self) -> Result<Snapshot> {
+        let start = Instant::now();
+        let mut result = self.read();
+        for _ in 1..CHECKS {
+            let is_restarting = matches!(
+                result,
+                Err(RouterError::Unreachable | RouterError::UnexpectedPage)
+            );
+            if !is_restarting || start.elapsed() > LAST_CHECK {
+                break;
+            }
+            thread::sleep(self.check_delay);
+            result = self.read();
+        }
+        result
+    }
+
     /// Sends a change once. Then it reads the list until it shows this change and no other.
     pub fn apply(&self, snapshot: Snapshot, change: Change) -> Result<State> {
         let Snapshot { mut state, page } = snapshot;
         if change == Change::SetMode(state.mode) {
             return Ok(state);
-        }
-        if matches!(change, Change::Add(_)) && state.mode == Mode::Off && !self.adds_while_off {
-            let reason = "Choose Allow listed or Deny listed first.";
-            return Err(RouterError::Refused(reason.to_owned()));
         }
         let (action, body) = page.request(change)?;
         match change {

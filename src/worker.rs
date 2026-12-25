@@ -7,6 +7,7 @@ use std::thread;
 
 use anyhow::Result;
 
+use crate::allow::{self, Outcome, Plan, Step};
 use crate::guard::{self, Verdict};
 use crate::mac::Mac;
 use crate::router::{Change, Mode, Router, RouterError, State};
@@ -28,6 +29,8 @@ pub enum Request {
         /// The devices of which the user knows that they lose the Wi-Fi, after a question.
         approved: Option<Vec<Mac>>,
     },
+    /// Adds devices and then turns on "Allow listed".
+    Allow(Plan),
 }
 
 /// By hand, so that the password cannot be printed.
@@ -38,11 +41,12 @@ impl fmt::Debug for Request {
             Self::Disconnect => f.write_str("Disconnect"),
             Self::Refresh => f.write_str("Refresh"),
             Self::Change { change, .. } => write!(f, "{change:?}"),
+            Self::Allow(plan) => write!(f, "{plan:?}"),
         }
     }
 }
 
-/// The answer to every request except `Disconnect`.
+/// The answer to every request except `Disconnect`. Before it, `Allow` also gives `Progress`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reply {
     Done(State),
@@ -51,6 +55,8 @@ pub enum Reply {
     /// Nothing was sent, because the router has another mode than the user saw.
     ModeChanged(State),
     Failed(RouterError),
+    Progress(Step),
+    Allow(Outcome),
 }
 
 pub struct Worker {
@@ -78,10 +84,18 @@ impl Worker {
                     router = None;
                     continue;
                 }
-                let reply = answer(&mut router, request, &own).unwrap_or_else(Reply::Failed);
+                let reply = answer(&mut router, request, &own, |step| {
+                    let _ = sender.send(Reply::Progress(step));
+                    wake();
+                })
+                .unwrap_or_else(Reply::Failed);
                 if matches!(
                     reply,
                     Reply::Failed(RouterError::WrongPassword | RouterError::LoggedOut)
+                        | Reply::Allow(Outcome::Stopped {
+                            error: RouterError::WrongPassword | RouterError::LoggedOut,
+                            ..
+                        })
                 ) {
                     router = None;
                 }
@@ -104,6 +118,7 @@ fn answer(
     router: &mut Option<Router>,
     request: Request,
     own: impl Fn() -> Result<Vec<Mac>>,
+    report: impl FnMut(Step),
 ) -> std::result::Result<Reply, RouterError> {
     if let Request::Connect {
         address,
@@ -117,6 +132,10 @@ fn answer(
         return Ok(Reply::Done(state));
     }
     let router = router.as_ref().ok_or(RouterError::WrongPassword)?;
+    if let Request::Allow(plan) = &request {
+        let own = own().map_err(|error| RouterError::Refused(format!("{error:#}")))?;
+        return allow::run(router, plan, &own, report).map(Reply::Allow);
+    }
     let snapshot = router.read()?;
     let Request::Change {
         change,

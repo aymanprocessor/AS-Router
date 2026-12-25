@@ -13,6 +13,11 @@ impl Mac {
     pub fn router_text(self) -> String {
         self.0.map(|byte| format!("{byte:02X}")).concat()
     }
+
+    /// Whether the device made up this address. Phones do that, and can change it later.
+    pub fn is_random(self) -> bool {
+        self.0[0] & 2 != 0
+    }
 }
 
 impl FromStr for Mac {
@@ -76,6 +81,13 @@ mod tests {
             "00:00:00:00:00:00",
         ] {
             assert!(text.parse::<Mac>().is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn random_addresses_are_known() {
+        for (text, is_random) in [("46AE00000001", true), ("B88F00000001", false)] {
+            assert_eq!(text.parse::<Mac>().unwrap().is_random(), is_random);
         }
     }
 }

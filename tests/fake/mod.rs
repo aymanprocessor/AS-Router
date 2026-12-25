@@ -22,8 +22,8 @@ pub enum Behavior {
     LogOutOnChange,
     /// Deletes everything instead of one address.
     DeleteAll,
-    /// Takes new addresses while the list is off too.
-    AddsWhileOff,
+    /// Does not answer for a moment after each change, as when its Wi-Fi restarts.
+    GoneAfterChange,
     /// Shows another page.
     StrangePage,
 }
@@ -35,6 +35,8 @@ pub struct Inner {
     /// The body of each change.
     pub posts: Vec<String>,
     is_logged_out: bool,
+    /// How many requests get no answer.
+    gone: u32,
 }
 
 #[derive(Clone)]
@@ -55,6 +57,7 @@ impl Fake {
                 list: list.iter().map(|mac| mac.to_string()).collect(),
                 posts: Vec::new(),
                 is_logged_out: false,
+                gone: 0,
             })),
         };
         let server = fake.clone();
@@ -88,6 +91,10 @@ impl Fake {
             }
         };
         let mut inner = self.inner();
+        if inner.gone > 0 {
+            inner.gone -= 1;
+            return Ok(());
+        }
         if inner.is_logged_out || header(&head, "authorization") != AUTHORIZATION {
             // As the real one, without a text after the status.
             return stream.write_all(
@@ -103,6 +110,10 @@ impl Fake {
                 Behavior::DropChanges => return Ok(()),
                 Behavior::LogOutOnChange => inner.is_logged_out = true,
                 Behavior::IgnoreChanges => {}
+                Behavior::GoneAfterChange => {
+                    inner.change(&body);
+                    inner.gone = 3;
+                }
                 Behavior::DeleteAll => inner.list.clear(),
                 _ => inner.change(&body),
             }
@@ -149,9 +160,7 @@ impl Inner {
         }
         if find("setFilterMode").is_some() {
             self.mode = find("wlanAcEnabled").unwrap().parse().unwrap();
-        } else if find("addFilterMac").is_some()
-            && (self.mode != 0 || self.behavior == Behavior::AddsWhileOff)
-        {
+        } else if find("addFilterMac").is_some() {
             // The form has the mode too. A browser sends the one that the page shows.
             self.mode = find("wlanAcEnabled").unwrap().parse().unwrap();
             self.list.push(find("mac").unwrap().to_owned());
