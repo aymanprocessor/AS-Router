@@ -2,37 +2,58 @@
 
 # AS Router
 
-**[تحميل آخر إصدار](https://github.com/aymanprocessor/AS-Router/releases/latest)**: ملف `as-router.exe` واحد، بدون تثبيت.
+A Windows program that manages the Wi-Fi access list of a D-Link DSL-224 router, without opening the
+router's web page.
 
-برنامج ويندوز يضيف عناوين MAC إلى قائمة الواي فاي في راوتر D-Link DSL-224 ويحذفها، بدون فتح صفحة الراوتر.
-يغيّر صفحة Advanced Wireless ← Access Control، وهي تتحكم في أجهزة الواي فاي فقط، وليس المتصلة بكابل.
+**[Download the latest version](https://github.com/aymanprocessor/AS-Router/releases/latest)**: a
+single file, `as-router.exe`. Nothing has to be installed.
 
-- كلمة السر في الذاكرة فقط، إلا إذا اختار المستخدم Save. عندها يحفظها Windows Credential Manager مشفرة لحساب Windows، باسم `AS Router`، ولا تُكتب في أي ملف.
-- أسماء الأجهزة التي يكتبها المستخدم في `%APPDATA%\AS Router\names.txt`، ولا تصل إلى الراوتر.
-- لا تظهر رسالة نجاح إلا بعد قراءة القائمة من الراوتر والتأكد من التعديل.
-- قبل أي تعديل يفصل جهازًا، يعرض البرنامج الأجهزة ويطلب تأكيدًا. ويمنع فصل الكمبيوتر نفسه.
-- يسأل GitHub عن إصدار جديد عند التشغيل، ويمكن إيقاف ذلك من About. لا يثبّت شيئًا إلا بضغطة، وبعد التأكد من توقيع الملف.
-- صفحة الراوتر HTTP بدون تشفير، فكلمة السر تمر مكشوفة داخل الشبكة المحلية.
+It changes the page *Advanced Wireless > Access Control* of the router. That page controls Wi-Fi
+devices only, not the ones connected by cable.
 
-## الأوامر
+## What it does
+
+- Shows the devices on the network, and adds their MAC addresses to the access list or removes them.
+- Switches the list between *Off*, *Allow listed* and *Deny listed*. Before *Allow listed* is turned
+  on, you choose which devices to keep, and they are added first.
+- Shows which devices a change would disconnect and asks you to confirm. It does not let you
+  disconnect the computer it runs on.
+- Reports success only after reading the list back from the router.
+- Lets you give devices your own names.
+
+## Privacy and security
+
+- The password stays in memory, unless you choose *Save*. Then the Windows Credential Manager keeps
+  it, encrypted for your Windows account, under the name `AS Router`. It is never written to a file.
+- The names of the devices are in `%APPDATA%\AS Router\names.txt`. They are not sent to the router.
+- The program asks GitHub for a new version when it starts. You can turn this off in *About*. An
+  update is installed only when you click, and only if its signature is valid.
+- The router's page uses HTTP without encryption, so the password crosses your local network in a
+  readable form. This is also true when you use the page in a browser.
+
+## Development
 
 ```
 cargo build --release            # target/release/as-router.exe
-cargo test                       # على راوتر وهمي، بدون الراوتر الحقيقي
-cargo run --example fake_router  # راوتر وهمي لتجربة الواجهة
-cargo run --example inspect -- 192.168.1.1 admin   # يعرض شكل صفحات الراوتر، بدون أي تعديل
+cargo test                       # uses a fake router, never a real one
+cargo run --example fake_router  # a fake router for trying the window
+cargo run --example inspect -- 192.168.1.1 admin   # shows how the router's pages are built, changes nothing
 ```
 
-إذا كان مسار المشروع طويلًا وظهر الخطأ LNK1104، اضبط `CARGO_TARGET_DIR` على مجلد قصير.
+If the path of the project is long and the linker fails with LNK1104, set `CARGO_TARGET_DIR` to a
+short folder.
 
-## إصدار جديد
+### Releasing a version
 
-1. غيّر `version` في `Cargo.toml`، واكتب الجديد في `docs/RELEASE_NOTES.md`، ثم commit.
-2. ارفع الـ commit، ثم الـ tag باسم `v<version>`.
-3. يختبر `.github/workflows/release.yml` البرنامج ويبنيه، ثم يوقّعه `scripts/release.ps1` وتظهر صفحة الإصدار.
+1. Change `version` in `Cargo.toml`, describe the version in `docs/RELEASE_NOTES.md`, and commit.
+2. Push the commit, and then the tag `v<version>`.
+3. `.github/workflows/release.yml` tests and builds the program, `scripts/release.ps1` signs it, and
+   the release is published.
 
-مفتاح التوقيع السري في GitHub secret باسم `UPDATE_KEY`. إذا ضاع، لن تستطيع النسخ المثبتة التحديث. ولا تغيّر `PUBLIC_KEY` في `src/update.rs`.
+The secret signing key is in the GitHub secret `UPDATE_KEY`. If it is lost, installed programs can no
+longer be updated. For the same reason, do not change `PUBLIC_KEY` in `src/update.rs`.
 
-الواجهة والخطوط من AS OCR Tools. خط Inter برخصة OFL، وأيقونات Phosphor برخصة MIT.
+## License
 
-رخصة البرنامج MIT.
+MIT. The Inter font is under the SIL Open Font License, and the Phosphor icons are under the MIT
+License. This program does not belong to D-Link.
