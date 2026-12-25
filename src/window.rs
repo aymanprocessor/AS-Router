@@ -330,6 +330,13 @@ impl Window {
                 }
             });
         });
+        if matches!(self.waiting, Some(Request::Change { .. })) {
+            draw_note(
+                ui,
+                "Waiting for the router. It restarts its Wi-Fi after a change, \
+                 which can take 40 seconds.",
+            );
+        }
         if let Some((is_success, text)) = &self.message {
             ui.add_space(8.0);
             let color = if *is_success {

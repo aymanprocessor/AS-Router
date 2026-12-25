@@ -18,9 +18,10 @@ const ACCESS_ACTION: &str = "form2WlAc";
 
 const TIMEOUT: Duration = Duration::from_secs(8);
 /// How often the list is read after a change. The router can need a moment to show it.
-const CHECKS: u32 = 4;
-/// After this time no new check starts, so a slow router does not hold the window for long.
-const LAST_CHECK: Duration = Duration::from_secs(16);
+const CHECKS: u32 = 20;
+/// After this time no new check starts. The DSL-224 restarts its Wi-Fi after each change, and
+/// shows a page that asks to wait for about 20 seconds.
+const LAST_CHECK: Duration = Duration::from_secs(40);
 
 /// What the router does with the addresses in its list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,7 +173,7 @@ impl Router {
             agent: config.into(),
             address,
             authorization: format!("Basic {}", base64(format!("{user}:{password}").as_bytes())),
-            check_delay: Duration::from_millis(1500),
+            check_delay: Duration::from_secs(2),
         })
     }
 
@@ -291,7 +292,7 @@ impl Router {
 /// What the program needs from the page with the list. The numbers are positions of fields.
 struct AccessPage {
     mode: Mode,
-    /// Each address, with the position of its checkbox in the form that deletes.
+    /// Each address, with the position of its radio button in the form that deletes.
     list: Vec<(Mac, usize)>,
     /// The form, its list of modes and its button.
     change_mode: (Form, usize, usize),
@@ -351,18 +352,13 @@ impl AccessPage {
         let mode = Mode::from_text(&chosen.filter(|_| select.checked)?.1)?;
         let rows = page::rows(html).into_iter().filter_map(|row| {
             let mac: Mac = row.cells.iter().find_map(|cell| cell.parse().ok())?;
-            let checkbox = row
-                .fields
-                .into_iter()
-                .find(|field| field.kind == "checkbox")?;
+            let checkbox = row.fields.into_iter().find(is_choice)?;
             Some((mac, checkbox))
         });
         let rows: Vec<_> = rows.collect();
         // The order says which checkbox belongs to which address, because names can repeat.
         let boxes = delete.0.fields.iter().enumerate();
-        let boxes: Vec<_> = boxes
-            .filter(|(_, field)| field.kind == "checkbox")
-            .collect();
+        let boxes: Vec<_> = boxes.filter(|(_, field)| is_choice(field)).collect();
         // The page also says how many there are. Another number means that some were not read.
         let total = delete
             .0
@@ -414,7 +410,7 @@ impl AccessPage {
                 };
                 let (form, button) = &self.delete;
                 let body = body(form, *button, |index, field| {
-                    if field.kind == "checkbox" {
+                    if is_choice(field) {
                         return (index == *checkbox).then(|| field.value.clone());
                     }
                     sent(field)
@@ -461,6 +457,11 @@ fn devices(html: &str) -> Vec<Device> {
         });
     }
     devices
+}
+
+/// What chooses an address to delete. The DSL-224 has a `radio` for each.
+fn is_choice(field: &Field) -> bool {
+    matches!(&*field.kind, "radio" | "checkbox")
 }
 
 /// The DSL-224 marks no option as selected. A script at the end of the page chooses it, with a

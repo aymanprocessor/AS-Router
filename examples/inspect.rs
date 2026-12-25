@@ -66,6 +66,8 @@ fn main() -> Result<()> {
                     "isable",
                     "<form",
                     "<input",
+                    "<tr",
+                    "<td",
                 ];
                 if words.iter().any(|word| line.contains(word)) {
                     println!("| {}", hide_macs(line));

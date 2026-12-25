@@ -127,6 +127,11 @@ fn header(head: &str, name: &str) -> String {
         .unwrap_or_default()
 }
 
+/// As the real one shows an address: 12 small letters and digits.
+fn bare(mac: &str) -> String {
+    mac.replace(':', "").to_lowercase()
+}
+
 impl Inner {
     /// Does what a browser would have asked for.
     fn change(&mut self, body: &str) {
@@ -147,11 +152,8 @@ impl Inner {
             self.mode = find("wlanAcEnabled").unwrap().parse().unwrap();
             self.list.push(find("mac").unwrap().to_owned());
         } else if find("deleteSelFilterMac").is_some() {
-            let mut index = 0;
-            self.list.retain(|_| {
-                index += 1;
-                find(&format!("select{index}")).is_none()
-            });
+            let chosen = find("select").unwrap_or_default();
+            self.list.retain(|mac| bare(mac) != chosen);
         }
     }
 
@@ -164,11 +166,11 @@ impl Inner {
         let rows: String = self
             .list
             .iter()
-            .enumerate()
-            .map(|(index, mac)| {
-                let number = index + 1;
+            .map(|mac| {
+                let mac = bare(mac);
                 format!(
-                    "<tr><td>{mac}</td><td><input type=checkbox name=select{number} value=ON></td></tr>"
+                    "<tr><td align=center><font size=\"2\">{mac}</td>\n\
+                     <td align=center><input type=\"radio\" name=\"select\" value=\"{mac}\"></td></tr>"
                 )
             })
             .collect();
