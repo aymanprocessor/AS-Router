@@ -6,7 +6,12 @@ mod fake;
 use fake::{Behavior, Fake, PASSWORD, USER};
 
 fn main() {
-    let fake = Fake::start(8224, Behavior::Normal, 0, &["02000000000A"]);
+    // With this word it takes new addresses while the list is off.
+    let behavior = match std::env::args().nth(1).as_deref() {
+        Some("adds-while-off") => Behavior::AddsWhileOff,
+        _ => Behavior::Normal,
+    };
+    let fake = Fake::start(8224, behavior, 0, &["02000000000A"]);
     println!("{} user: {USER} password: {PASSWORD}", fake.address);
     loop {
         std::thread::park();

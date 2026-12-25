@@ -104,6 +104,24 @@ fn nothing_is_added_while_the_list_is_off() {
 }
 
 #[test]
+fn adding_while_off_can_be_tried() {
+    for (behavior, takes_it) in [(Behavior::AddsWhileOff, true), (Behavior::Normal, false)] {
+        let fake = Fake::start(0, behavior, 0, &[SECOND]);
+        let mut router = connect(&fake, PASSWORD);
+        router.adds_while_off = true;
+        let result = add(&router, mac(FIRST));
+        if takes_it {
+            assert_eq!(result.unwrap().list, [mac(SECOND), mac(FIRST)]);
+        } else {
+            assert_eq!(result, Err(RouterError::NotConfirmed));
+        }
+        // It was sent once, and the list is still off.
+        assert_eq!(fake.inner().posts.len(), 1);
+        assert_eq!(fake.inner().mode, 0);
+    }
+}
+
+#[test]
 fn wrong_password() {
     let fake = Fake::start(0, Behavior::Normal, 0, &[]);
     let router = connect(&fake, "wrong");

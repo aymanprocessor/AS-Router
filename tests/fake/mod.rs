@@ -22,6 +22,8 @@ pub enum Behavior {
     LogOutOnChange,
     /// Deletes everything instead of one address.
     DeleteAll,
+    /// Takes new addresses while the list is off too.
+    AddsWhileOff,
     /// Shows another page.
     StrangePage,
 }
@@ -147,7 +149,9 @@ impl Inner {
         }
         if find("setFilterMode").is_some() {
             self.mode = find("wlanAcEnabled").unwrap().parse().unwrap();
-        } else if find("addFilterMac").is_some() && self.mode != 0 {
+        } else if find("addFilterMac").is_some()
+            && (self.mode != 0 || self.behavior == Behavior::AddsWhileOff)
+        {
             // The form has the mode too. A browser sends the one that the page shows.
             self.mode = find("wlanAcEnabled").unwrap().parse().unwrap();
             self.list.push(find("mac").unwrap().to_owned());

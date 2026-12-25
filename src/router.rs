@@ -154,6 +154,9 @@ pub struct Router {
     authorization: String,
     /// The time between two checks of a change.
     pub check_delay: Duration,
+    /// Whether to send new addresses while the list is off. The page of the DSL-224 does not offer
+    /// that, and it is not known whether the router takes them.
+    pub adds_while_off: bool,
 }
 
 impl Router {
@@ -174,6 +177,7 @@ impl Router {
             address,
             authorization: format!("Basic {}", base64(format!("{user}:{password}").as_bytes())),
             check_delay: Duration::from_secs(2),
+            adds_while_off: false,
         })
     }
 
@@ -203,6 +207,10 @@ impl Router {
         let Snapshot { mut state, page } = snapshot;
         if change == Change::SetMode(state.mode) {
             return Ok(state);
+        }
+        if matches!(change, Change::Add(_)) && state.mode == Mode::Off && !self.adds_while_off {
+            let reason = "Choose Allow listed or Deny listed first.";
+            return Err(RouterError::Refused(reason.to_owned()));
         }
         let (action, body) = page.request(change)?;
         match change {
@@ -391,9 +399,6 @@ impl AccessPage {
         let refuse = |reason: String| Err(RouterError::Refused(reason));
         let listed = |mac: Mac| self.list.iter().find(|(listed, _)| *listed == mac);
         match change {
-            Change::Add(_) if self.mode == Mode::Off => {
-                refuse("Choose Allow listed or Deny listed first.".to_owned())
-            }
             Change::Add(mac) if listed(mac).is_some() => {
                 refuse(format!("{mac} is already in the list."))
             }
