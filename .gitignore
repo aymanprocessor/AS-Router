@@ -1,4 +1,4 @@
 /target
 /.superpowers
-/RouterMac*.exe
-/inspect.exe
+/*.exe
+/out

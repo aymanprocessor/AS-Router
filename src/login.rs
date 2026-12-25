@@ -11,7 +11,9 @@ use windows_sys::Win32::Security::Credentials::{
 };
 
 /// Under this name the Credential Manager shows the login.
-pub const TARGET: &str = "Router MAC";
+pub const TARGET: &str = "AS Router";
+/// The entry from when the program was called Router MAC.
+pub const OLD_TARGET: &str = "Router MAC";
 
 /// Without `Debug`, so that nothing prints the password by accident.
 #[derive(Clone, PartialEq, Eq)]
@@ -39,6 +41,17 @@ pub fn save(target: &str, login: &Login) -> Result<()> {
     };
     // SAFETY: every pointer is to a buffer that lives during the call, and the texts end with a zero.
     check(unsafe { CredWriteW(&credential, 0) }).context("Windows did not save the password")
+}
+
+/// Gives the entry `old` the name `target`, unless there is one already.
+pub fn rename(old: &str, target: &str) -> Result<()> {
+    if load(target)?.is_none()
+        && let Some(login) = load(old)?
+    {
+        save(target, &login)?;
+        delete(old)?;
+    }
+    Ok(())
 }
 
 /// None if nothing is saved.
@@ -119,7 +132,7 @@ mod tests {
     #[test]
     fn login_is_saved_replaced_and_deleted() {
         // Not the entry of the real program.
-        let target = "Router MAC unit test";
+        let target = "AS Router unit test";
         delete(target).unwrap();
         assert!(load(target).unwrap().is_none());
         for password in ["test-password", "كلمة 🔑"] {
@@ -131,6 +144,12 @@ mod tests {
             save(target, &login).unwrap();
             assert!(load(target).unwrap() == Some(login));
         }
+        let renamed = "AS Router unit test 2";
+        rename(target, renamed).unwrap();
+        assert!(load(target).unwrap().is_none());
+        assert!(load(renamed).unwrap().is_some());
+        rename(target, renamed).unwrap();
+        delete(renamed).unwrap();
         delete(target).unwrap();
         assert!(load(target).unwrap().is_none());
         delete(target).unwrap();

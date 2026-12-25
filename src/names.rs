@@ -1,12 +1,13 @@
 //! The names that the user gives to devices. Only this program knows them, not the router.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
-use std::{env, fs, io};
+use std::path::{Path, PathBuf};
+use std::{fs, io};
 
 use anyhow::{Context, Result, bail};
 
 use crate::mac::Mac;
+use crate::settings;
 
 pub const MAX_LENGTH: usize = 40;
 
@@ -19,10 +20,21 @@ pub struct Names {
 }
 
 impl Names {
-    /// Where the names of this Windows account are.
-    pub fn default_path() -> Result<PathBuf> {
-        let folder = env::var_os("APPDATA").context("Windows did not say where to keep names")?;
-        Ok(PathBuf::from(folder).join("Router MAC").join("names.txt"))
+    /// The names of this Windows account. The first time they come from the folder of the program
+    /// when it was called Router MAC.
+    pub fn load_default() -> Result<Self> {
+        let path = settings::folder()?.join("names.txt");
+        Self::load_or_copy(path, &settings::old_folder()?.join("names.txt"))
+    }
+
+    fn load_or_copy(path: PathBuf, old: &Path) -> Result<Self> {
+        if !path.exists() && old.exists() {
+            let folder = path.parent().unwrap_or(Path::new("."));
+            fs::create_dir_all(folder)
+                .and_then(|()| fs::copy(old, &path))
+                .context("The names of the devices could not be copied")?;
+        }
+        Self::load(path)
     }
 
     pub fn load(path: PathBuf) -> Result<Self> {
@@ -85,6 +97,8 @@ fn clean(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::env;
+
     use super::*;
 
     fn folder(name: &str) -> PathBuf {
@@ -110,6 +124,20 @@ mod tests {
         let names = Names::load(path).unwrap();
         assert_eq!(names.get(first), None);
         assert!(names.get(second).is_some());
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn names_of_the_old_program_are_copied_once() {
+        let folder = folder("old");
+        let (old, new) = (folder.join("old.txt"), folder.join("new").join("names.txt"));
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(&old, "02:00:00:00:00:0A Phone\n").unwrap();
+        let mac: Mac = "02000000000A".parse().unwrap();
+        let mut names = Names::load_or_copy(new.clone(), &old).unwrap();
+        assert_eq!(names.get(mac), Some("Phone"));
+        names.set(mac, "").unwrap();
+        assert_eq!(Names::load_or_copy(new, &old).unwrap().get(mac), None);
         fs::remove_dir_all(folder).unwrap();
     }
 

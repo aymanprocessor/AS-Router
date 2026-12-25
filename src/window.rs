@@ -1,16 +1,21 @@
 //! The window. Its look is the one of the settings window of AS OCR Tools.
 
+use std::thread;
+use std::time::Duration;
+
 use anyhow::{Result, anyhow};
 use eframe::egui::{
-    self, Align, Align2, Button, CentralPanel, Color32, CursorIcon, FontId, Frame, Id, Key, Label,
-    Layout, Margin, Modal, Panel, PointerButton, Rangef, Rect, ResizeDirection, RichText, Role,
-    ScrollArea, Sense, Spinner, Stroke, StrokeKind, TextEdit, Ui, UiBuilder, Vec2, ViewportBuilder,
-    ViewportCommand, WidgetInfo, pos2,
+    self, Align, Align2, Button, CentralPanel, Color32, ColorImage, CursorIcon, FontId, Frame, Id,
+    Image, Key, Label, Layout, Margin, Modal, Panel, PointerButton, Rangef, Rect, ResizeDirection,
+    RichText, Role, ScrollArea, Sense, Spinner, Stroke, StrokeKind, TextEdit, TextureFilter,
+    TextureHandle, TextureOptions, Ui, UiBuilder, Vec2, ViewportBuilder, ViewportCommand,
+    WidgetInfo, pos2,
     text::{CCursor, CCursorRange},
     text_edit::TextEditState,
     vec2,
 };
 
+use crate::about::About;
 use crate::allow::{Outcome, Plan, Step};
 use crate::arabic;
 use crate::guard::{self, Verdict};
@@ -18,7 +23,9 @@ use crate::login::{self, Login};
 use crate::mac::Mac;
 use crate::names::{MAX_LENGTH, Names};
 use crate::router::{Change, Device, Mode, RouterError, State, parse_address};
+use crate::settings::Settings;
 use crate::theme::{self, ButtonKind};
+use crate::update;
 use crate::worker::{Reply, Request, Worker};
 
 const WINDOW_SIZE: [f32; 2] = [900.0, 640.0];
@@ -44,27 +51,31 @@ const MODES: [(Mode, &str); 3] = [
 ];
 
 /// Shows the window until the user closes it.
-pub fn show() -> Result<()> {
+pub fn show(page: Page) -> Result<()> {
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png"))?;
+    let logo =
+        ColorImage::from_rgba_unmultiplied([icon.width as usize, icon.height as usize], &icon.rgba);
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_inner_size(WINDOW_SIZE)
             .with_min_inner_size(MIN_WINDOW_SIZE)
             // The window draws its own title bar.
             .with_decorations(false)
-            .with_transparent(true),
+            .with_transparent(true)
+            .with_icon(icon),
         renderer: eframe::Renderer::Glow,
         centered: true,
         ..Default::default()
     };
     let font = arabic::load_font("segoeui.ttf")?;
     eframe::run_native(
-        "Router MAC",
+        "AS Router",
         options,
         Box::new(move |creation| {
             theme::apply(&creation.egui_ctx, Some(font));
             let ctx = creation.egui_ctx.clone();
             let mut window = Window {
-                page: Page::Connection,
+                page,
                 page_since: 0.0,
                 is_glass: theme::use_glass_windows(),
                 address: "192.168.1.1".to_owned(),
@@ -80,12 +91,26 @@ pub fn show() -> Result<()> {
                 allow: None,
                 step: None,
                 rename: None,
+                about: About::default(),
+                settings: Settings::load(),
+                logo: creation.egui_ctx.load_texture("logo", logo, LOGO_OPTIONS),
                 names: Names::default(),
                 saves_password: false,
                 worker: Worker::start(move || ctx.request_repaint()),
             };
+            if let Err(error) = login::rename(login::OLD_TARGET, login::TARGET) {
+                window.message = Some((false, format!("{error:#}.")));
+            }
             window.fill_login();
-            match Names::default_path().and_then(Names::load) {
+            if window.settings.check_updates {
+                window.about.check(&creation.egui_ctx, false);
+            }
+            // Not at once, because the old program may still be closing after an update.
+            thread::spawn(|| {
+                thread::sleep(Duration::from_secs(5));
+                update::remove_old();
+            });
+            match Names::load_default() {
                 Ok(names) => window.names = names,
                 Err(error) => window.message = Some((false, format!("{error:#}."))),
             }
@@ -95,18 +120,24 @@ pub fn show() -> Result<()> {
     .map_err(|error| anyhow!("the window failed: {error}"))
 }
 
+/// The logo is much larger than it is drawn.
+const LOGO_OPTIONS: TextureOptions =
+    TextureOptions::LINEAR.with_mipmap_mode(Some(TextureFilter::Linear));
+
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Page {
+pub enum Page {
     Devices,
     List,
     Connection,
+    About,
 }
 
 /// The pages in the sidebar: icon and name.
-const PAGES: [(Page, &str, &str); 3] = [
+const PAGES: [(Page, &str, &str); 4] = [
     (Page::Devices, "\u{eba4}", "Devices"),
     (Page::List, "\u{e2f2}", "Access list"),
     (Page::Connection, "\u{e4ea}", "Connection"),
+    (Page::About, "\u{e2ce}", "About"),
 ];
 
 /// A question before a change, or the reason why it is not possible.
@@ -238,6 +269,9 @@ struct Window {
     /// What the router does now, while it gets several changes.
     step: Option<Step>,
     rename: Option<Rename>,
+    about: About,
+    settings: Settings,
+    logo: TextureHandle,
     names: Names,
     /// Whether Windows keeps the password after the next login.
     saves_password: bool,
@@ -252,6 +286,8 @@ impl eframe::App for Window {
 
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         self.receive(ui);
+        self.about.is_busy = self.waiting.is_some();
+        self.about.update(ui.ctx());
         // The sidebar is the clearest glass. The page is darker, because it has more text.
         let (window, accent) = (ui.max_rect(), theme::accent(ui));
         let sidebar = window.with_max_x(window.left() + SIDEBAR_WIDTH);
@@ -277,6 +313,8 @@ impl eframe::App for Window {
         };
         let frame = Frame::new().inner_margin(title);
         CentralPanel::default().frame(frame).show(ui, |ui| {
+            // The page has its own button.
+            self.about.draw_banner(ui, self.page != Page::About);
             // Each page keeps its own place.
             let scroll = ScrollArea::vertical().id_salt(self.page as u8);
             scroll.auto_shrink(false).show(ui, |ui| {
@@ -293,6 +331,7 @@ impl eframe::App for Window {
                             Page::Devices => self.draw_devices(ui),
                             Page::List => self.draw_list(ui),
                             Page::Connection => self.draw_connection(ui),
+                            Page::About => self.draw_about(ui),
                         }
                     });
             });
@@ -511,9 +550,8 @@ impl Window {
         ui.add_space(2.0);
         ui.horizontal(|ui| {
             ui.add_space(8.0);
-            let icon = RichText::new("\u{e40c}").font(theme::icon(22.0));
-            ui.label(icon.color(theme::accent(ui)));
-            let title = RichText::new("Router MAC").font(theme::bold(18.0));
+            ui.add(Image::new(&self.logo).fit_to_exact_size(Vec2::splat(24.0)));
+            let title = RichText::new("AS Router").font(theme::bold(18.0));
             ui.label(title.color(theme::TEXT));
         });
         ui.add_space(14.0);
@@ -810,6 +848,19 @@ impl Window {
                 }),
                 Err(error) => self.message = Some((false, error.to_string())),
             }
+        }
+    }
+
+    fn draw_about(&mut self, ui: &mut Ui) {
+        let before = self.settings.clone();
+        self.about.draw_page(ui, &self.logo, &mut self.settings);
+        if self.settings != before
+            && let Err(error) = self.settings.save()
+        {
+            self.message = Some((false, format!("{error:#}.")));
+        }
+        if let Some((false, text)) = &self.message {
+            ui.colored_label(theme::ERROR, text);
         }
     }
 

@@ -4,9 +4,9 @@
 use std::time::Duration;
 
 use anyhow::Result;
-use router_mac::mac::Mac;
-use router_mac::page;
-use router_mac::router::{Router, parse_address};
+use as_router::mac::Mac;
+use as_router::page;
+use as_router::router::{Router, parse_address};
 
 #[path = "password/mod.rs"]
 mod password;

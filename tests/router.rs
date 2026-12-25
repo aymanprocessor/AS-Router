@@ -3,12 +3,12 @@ mod fake;
 use std::net::TcpListener;
 use std::time::Duration;
 
+use as_router::allow::{self, Outcome, Plan, Step};
+use as_router::guard::Verdict;
+use as_router::mac::Mac;
+use as_router::router::{Change, Mode, Router, RouterError, State, parse_address};
+use as_router::worker::{Reply, Request, Worker};
 use fake::{Behavior, Fake, PASSWORD, USER};
-use router_mac::allow::{self, Outcome, Plan, Step};
-use router_mac::guard::Verdict;
-use router_mac::mac::Mac;
-use router_mac::router::{Change, Mode, Router, RouterError, State, parse_address};
-use router_mac::worker::{Reply, Request, Worker};
 
 const FIRST: &str = "02000000000A";
 const SECOND: &str = "02000000000B";
