@@ -5,18 +5,19 @@ use eframe::egui::{
     self, Align, Align2, Button, CentralPanel, Color32, CursorIcon, FontId, Frame, Id, Key, Label,
     Layout, Margin, Modal, Panel, PointerButton, Rangef, Rect, ResizeDirection, RichText, Role,
     ScrollArea, Sense, Spinner, Stroke, StrokeKind, TextEdit, Ui, UiBuilder, Vec2, ViewportBuilder,
-    ViewportCommand, WidgetInfo, pos2, vec2,
+    ViewportCommand, WidgetInfo, pos2, text_edit::TextEditState, vec2,
 };
 
 use crate::arabic;
-use crate::guard::{self, Verdict};
+use crate::guard::Verdict;
 use crate::mac::Mac;
-use crate::router::{Device, Mode, RouterError, State, parse_address};
+use crate::router::{Change, Device, Mode, RouterError, State, parse_address};
 use crate::theme::{self, ButtonKind};
-use crate::worker::{Request, Worker};
+use crate::worker::{Reply, Request, Worker};
 
 const WINDOW_SIZE: [f32; 2] = [900.0, 640.0];
-const MIN_WINDOW_SIZE: [f32; 2] = [760.0, 440.0];
+/// Narrower, the text of a row would lie under its control.
+const MIN_WINDOW_SIZE: [f32; 2] = [850.0, 440.0];
 /// The strip at the top that moves the window.
 const TITLE_HEIGHT: f32 = 48.0;
 /// How near to its edge the mouse can resize the window.
@@ -63,6 +64,7 @@ pub fn show() -> Result<()> {
                 password: String::new(),
                 new_mac: String::new(),
                 state: None,
+                is_stale: false,
                 waiting: None,
                 message: None,
                 dialog: None,
@@ -109,6 +111,8 @@ struct Window {
     new_mac: String,
     /// What the router said last. `None` while there is no connection.
     state: Option<State>,
+    /// Whether the router can have changed since. Then nothing may be changed before a refresh.
+    is_stale: bool,
     /// The request that the router has not answered yet.
     waiting: Option<Request>,
     /// The result of the last request, and whether it worked.
@@ -194,6 +198,21 @@ impl Window {
         }
     }
 
+    fn send_change(&mut self, change: Change) {
+        if let Some(state) = &self.state {
+            self.send(Request::Change {
+                change,
+                seen: state.mode,
+                approved: None,
+            });
+        }
+    }
+
+    /// Whether a change can be sent now.
+    fn is_free(&self) -> bool {
+        self.waiting.is_none() && !self.is_stale
+    }
+
     /// Takes the answer of the router, if there is one.
     fn receive(&mut self, ui: &Ui) {
         let Ok(reply) = self.worker.replies.try_recv() else {
@@ -201,92 +220,57 @@ impl Window {
         };
         let request = self.waiting.take();
         match reply {
-            Ok(state) => {
-                self.state = Some(state);
+            Reply::Done(state) => {
+                self.set_state(state);
                 let done = match request {
                     Some(Request::Connect { .. }) => {
-                        self.password.clear();
+                        forget_password(ui.ctx(), &mut self.password);
                         self.open(ui, Page::Devices);
                         None
                     }
-                    Some(Request::Add(mac)) => {
-                        self.new_mac.clear();
-                        Some(format!("{mac} is now in the list of the router."))
-                    }
-                    Some(Request::Remove(mac)) => Some(format!("{mac} is no longer in the list.")),
-                    Some(Request::SetMode(mode)) => {
-                        Some(format!("The router now uses: {}.", mode_name(mode)))
-                    }
+                    Some(Request::Change { change, .. }) => Some(match change {
+                        Change::Add(mac) => {
+                            self.new_mac.clear();
+                            format!("{mac} is now in the list of the router.")
+                        }
+                        Change::Remove(mac) => format!("{mac} is no longer in the list."),
+                        Change::SetMode(mode) => {
+                            format!("The router now uses: {}.", mode_name(mode))
+                        }
+                    }),
                     _ => None,
                 };
                 self.message = done.map(|text| (true, text));
             }
-            Err(error) => {
-                if error == RouterError::WrongPassword {
-                    self.state = None;
-                    self.open(ui, Page::Connection);
+            Reply::Ask(state, verdict) => {
+                self.set_state(state);
+                if let Some(Request::Change { change, seen, .. }) = request {
+                    self.dialog = dialog(change, seen, verdict);
+                }
+            }
+            Reply::ModeChanged(state) => {
+                self.set_state(state);
+                let text = "Nothing was sent: the mode of the router had changed. \
+                            Look at it and try again.";
+                self.message = Some((false, text.to_owned()));
+            }
+            Reply::Failed(error) => {
+                match error {
+                    RouterError::WrongPassword | RouterError::LoggedOut => {
+                        self.state = None;
+                        self.open(ui, Page::Connection);
+                    }
+                    RouterError::Refused(_) => {}
+                    _ => self.is_stale = true,
                 }
                 self.message = Some((false, error.to_string()));
             }
         }
     }
 
-    /// Sends a change at once, asks first, or explains why not.
-    fn ask(&mut self, title: String, verdict: Verdict, request: Request) {
-        self.dialog = Some(match verdict {
-            Verdict::Allowed => return self.send(request),
-            Verdict::Confirm(lost) => Dialog {
-                title,
-                text: if lost.is_empty() {
-                    "No device that is connected now loses the Wi-Fi.".to_owned()
-                } else {
-                    "These devices lose the Wi-Fi:".to_owned()
-                },
-                lost,
-                request: Some(request),
-            },
-            Verdict::Blocked(reason) => blocked(reason.to_owned()),
-        });
-    }
-
-    fn change_mode(&mut self, mode: Mode) {
-        let Some(state) = &self.state else { return };
-        let verdict = match guard::wifi_macs() {
-            Ok(own) => guard::check_mode(state, mode, &own),
-            // Without these addresses nobody knows whether this computer loses the Wi-Fi.
-            Err(_) if mode == Mode::Off => Verdict::Allowed,
-            Err(error) => {
-                self.dialog = Some(blocked(format!("{error:#}")));
-                return;
-            }
-        };
-        let title = format!("Change to {}?", mode_name(mode));
-        self.ask(title, verdict, Request::SetMode(mode));
-    }
-
-    fn add(&mut self, mac: Mac) {
-        self.check(mac, guard::check_add, "Deny", Request::Add(mac));
-    }
-
-    fn remove(&mut self, mac: Mac) {
-        self.check(mac, guard::check_remove, "Delete", Request::Remove(mac));
-    }
-
-    fn check(
-        &mut self,
-        mac: Mac,
-        check: fn(&State, Mac, &[Mac]) -> Verdict,
-        verb: &str,
-        request: Request,
-    ) {
-        let Some(state) = &self.state else { return };
-        match guard::wifi_macs() {
-            Ok(own) => {
-                let verdict = check(state, mac, &own);
-                self.ask(format!("{verb} {mac}?"), verdict, request);
-            }
-            Err(error) => self.dialog = Some(blocked(format!("{error:#}"))),
-        }
+    fn set_state(&mut self, state: State) {
+        self.state = Some(state);
+        self.is_stale = false;
     }
 
     fn draw_sidebar(&mut self, ui: &mut Ui) {
@@ -368,6 +352,7 @@ impl Window {
         if state.devices.is_empty() {
             return draw_note(ui, "The router shows no devices.");
         }
+        let is_free = self.is_free();
         let mut chosen = None;
         for (title, is_wireless) in [("Wi-Fi", true), ("Cable, or not connected", false)] {
             let devices = state.devices.iter();
@@ -388,7 +373,7 @@ impl Window {
                             ui.label(text);
                             return;
                         }
-                        let can_add = state.can_add() && self.waiting.is_none();
+                        let can_add = state.can_add() && is_free;
                         ui.push_id(device.mac, |ui| {
                             if draw_button(ui, "Add", ButtonKind::Main, can_add) {
                                 chosen = Some(device.mac);
@@ -399,7 +384,7 @@ impl Window {
             });
         }
         if let Some(mac) = chosen {
-            self.add(mac);
+            self.send_change(Change::Add(mac));
         }
     }
 
@@ -409,7 +394,7 @@ impl Window {
         let Some(state) = self.state.clone() else {
             return self.draw_not_connected(ui);
         };
-        let is_free = self.waiting.is_none();
+        let is_free = self.is_free();
         let mut mode = state.mode;
         draw_group(ui, "Mode", |ui| {
             let description = match mode {
@@ -422,7 +407,7 @@ impl Window {
             });
         });
         if mode != state.mode {
-            self.change_mode(mode);
+            self.send_change(Change::SetMode(mode));
         }
 
         let mut added = None;
@@ -431,7 +416,7 @@ impl Window {
             draw_row(ui, "MAC address", description, |ui| {
                 let is_ready = is_free && state.can_add() && !self.new_mac.trim().is_empty();
                 let is_clicked = draw_button(ui, "Add", ButtonKind::Main, is_ready);
-                let is_entered = draw_field(ui, &mut self.new_mac, "", false);
+                let is_entered = draw_field(ui, &mut self.new_mac, "");
                 if is_clicked || (is_entered && is_ready) {
                     added = Some(self.new_mac.parse::<Mac>());
                 }
@@ -445,7 +430,7 @@ impl Window {
             );
         }
         match added {
-            Some(Ok(mac)) => self.add(mac),
+            Some(Ok(mac)) => self.send_change(Change::Add(mac)),
             Some(Err(error)) => self.message = Some((false, format!("{error}."))),
             None => {}
         }
@@ -471,7 +456,7 @@ impl Window {
             }
         });
         if let Some(mac) = removed {
-            self.remove(mac);
+            self.send_change(Change::Remove(mac));
         }
     }
 
@@ -498,15 +483,15 @@ impl Window {
         draw_group(ui, "Router", |ui| {
             ui.add_enabled_ui(is_free, |ui| {
                 draw_row(ui, "Address", "On your home network", |ui| {
-                    is_entered |= draw_field(ui, &mut self.address, "192.168.1.1", false);
+                    is_entered |= draw_field(ui, &mut self.address, "192.168.1.1");
                 });
                 draw_separator(ui);
                 draw_row(ui, "User name", "The one of the router page", |ui| {
-                    is_entered |= draw_field(ui, &mut self.user, "admin", false);
+                    is_entered |= draw_field(ui, &mut self.user, "admin");
                 });
                 draw_separator(ui);
                 draw_row(ui, "Password", "Not the one of the Wi-Fi", |ui| {
-                    is_entered |= draw_field(ui, &mut self.password, "", true);
+                    is_entered |= draw_password(ui, &mut self.password);
                 });
             });
         });
@@ -623,6 +608,44 @@ fn device_details(device: &Device) -> String {
     }
 }
 
+/// The question or the explanation for `verdict`. None if there is nothing to ask.
+fn dialog(change: Change, seen: Mode, verdict: Verdict) -> Option<Dialog> {
+    let lost = match verdict {
+        Verdict::Allowed => return None,
+        Verdict::Blocked(reason) => return Some(blocked(reason.to_owned())),
+        Verdict::Confirm(lost) => lost,
+    };
+    let title = match change {
+        Change::Add(mac) if seen == Mode::DenyListed => format!("Deny {mac}?"),
+        Change::Add(mac) => format!("Add {mac}?"),
+        Change::Remove(mac) => format!("Delete {mac}?"),
+        Change::SetMode(mode) => format!("Change to {}?", mode_name(mode)),
+    };
+    let text = if lost.is_empty() {
+        "No device that is connected now loses the Wi-Fi."
+    } else {
+        "These devices lose the Wi-Fi:"
+    };
+    Some(Dialog {
+        title,
+        text: text.to_owned(),
+        request: Some(Request::Change {
+            change,
+            seen,
+            approved: Some(lost.iter().map(|device| device.mac).collect()),
+        }),
+        lost,
+    })
+}
+
+const PASSWORD_ID: &str = "password";
+
+/// Clears the password, also in what Ctrl+Z would bring back.
+fn forget_password(ctx: &egui::Context, password: &mut String) {
+    password.clear();
+    ctx.data_mut(|data| data.remove::<TextEditState>(Id::unique(PASSWORD_ID)));
+}
+
 /// Draws one line of text at `left_center`, up to `width`. Names can be Arabic.
 fn draw_text(
     ui: &Ui,
@@ -695,14 +718,18 @@ fn draw_button(ui: &mut Ui, text: &str, kind: ButtonKind, is_enabled: bool) -> b
 }
 
 /// Draws a field for one line, and returns whether Enter was pressed in it.
-fn draw_field(ui: &mut Ui, text: &mut String, hint: &'static str, is_password: bool) -> bool {
-    let field = TextEdit::singleline(text)
-        .hint_text(hint)
-        .password(is_password)
-        .char_limit(200)
-        .margin(vec2(10.0, 8.0))
-        .desired_width(220.0);
-    let response = ui.add(field);
+fn draw_field(ui: &mut Ui, text: &mut String, hint: &'static str) -> bool {
+    show_field(ui, TextEdit::singleline(text).hint_text(hint))
+}
+
+fn draw_password(ui: &mut Ui, password: &mut String) -> bool {
+    let field = TextEdit::singleline(password).password(true);
+    show_field(ui, field.id(Id::unique(PASSWORD_ID)))
+}
+
+fn show_field(ui: &mut Ui, field: TextEdit) -> bool {
+    let field = field.char_limit(200).margin(vec2(10.0, 8.0));
+    let response = ui.add(field.desired_width(220.0));
     response.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter))
 }
 
@@ -953,4 +980,52 @@ fn draw_page_button(ui: &mut Ui, icon: &str, name: &str, chosen: bool) -> bool {
         color,
     );
     response.clicked()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn password_does_not_come_back() {
+        let ctx = egui::Context::default();
+        let mut password = String::new();
+        let mut time = 0.0;
+        let mut frame = |password: &mut String, events: Vec<egui::Event>, forgets: bool| {
+            // Enough time for a new step of Ctrl+Z.
+            time += 2.0;
+            let input = egui::RawInput {
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                draw_password(ui, password);
+                ui.memory_mut(|memory| memory.request_focus(Id::unique(PASSWORD_ID)));
+                if forgets {
+                    forget_password(ui.ctx(), password);
+                }
+            });
+            output.textures_delta.clear();
+        };
+        let undo = || egui::Event::Key {
+            key: Key::Z,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        };
+        frame(&mut password, vec![], false);
+        frame(
+            &mut password,
+            vec![egui::Event::Text("secret".into())],
+            false,
+        );
+        assert_eq!(password, "secret");
+        frame(&mut password, vec![], false);
+        frame(&mut password, vec![], true);
+        frame(&mut password, vec![], false);
+        frame(&mut password, vec![undo()], false);
+        assert_eq!(password, "");
+    }
 }

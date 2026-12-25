@@ -8,6 +8,7 @@ pub struct Field {
     pub kind: String,
     pub name: String,
     pub value: String,
+    /// For a `select`: whether the page itself says which option is chosen.
     pub checked: bool,
     /// The choices of a `select`: value and text.
     pub options: Vec<(String, String)>,
@@ -233,7 +234,6 @@ fn finish_select(mut field: Field) -> Field {
     let chosen = field.value.parse().unwrap_or(0);
     let chosen: Option<&(String, String)> = field.options.get::<usize>(chosen);
     field.value = chosen.map(|(value, _)| value.clone()).unwrap_or_default();
-    field.checked = false;
     field
 }
 
@@ -361,6 +361,7 @@ mod tests {
         assert_eq!(mode.options[1], ("1".into(), "Allow Listed".into()));
         // Browsers choose the first option when none is selected.
         assert_eq!(form.fields[1].value, "First");
+        assert!(mode.checked && !form.fields[1].checked);
     }
 
     #[test]

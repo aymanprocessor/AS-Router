@@ -52,7 +52,7 @@ fn main() -> Result<()> {
             println!("{script}: {}", html.matches(script).count());
         }
     }
-    match router.state() {
+    match router.read().map(|snapshot| snapshot.state) {
         Ok(state) => println!(
             "Read: {:?}, {} in the list, {} devices, {} of them on the Wi-Fi",
             state.mode,

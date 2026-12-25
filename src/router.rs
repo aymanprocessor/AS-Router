@@ -3,7 +3,7 @@
 use std::fmt;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ureq::Agent;
 
@@ -19,6 +19,8 @@ const ACCESS_ACTION: &str = "form2WlAc";
 const TIMEOUT: Duration = Duration::from_secs(8);
 /// How often the list is read after a change. The router can need a moment to show it.
 const CHECKS: u32 = 4;
+/// After this time no new check starts, so a slow router does not hold the window for long.
+const LAST_CHECK: Duration = Duration::from_secs(16);
 
 /// What the router does with the addresses in its list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,14 +68,31 @@ impl State {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Change {
+    Add(Mac),
+    Remove(Mac),
+    SetMode(Mode),
+}
+
+/// The state, and the page from which it was read. A change is made with exactly this page.
+pub struct Snapshot {
+    pub state: State,
+    page: AccessPage,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RouterError {
     WrongPassword,
+    /// The router forgot the login while it got a change.
+    LoggedOut,
     Unreachable,
     /// The page is not the one of a DSL-224, so nothing was sent.
     UnexpectedPage,
     /// A change was sent, but the router does not show it.
     NotConfirmed,
+    /// The change was made, but something else changed too.
+    OtherChanges,
     /// Not sent, for this reason.
     Refused(String),
 }
@@ -82,12 +101,19 @@ impl fmt::Display for RouterError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.write_str(match self {
             Self::WrongPassword => "The router did not accept the user name or password.",
+            Self::LoggedOut => {
+                "The router asks for the password again. The last change may have been made, so \
+                 connect and check the list."
+            }
             Self::Unreachable => "The router does not answer. Check its address and the cable.",
             Self::UnexpectedPage => {
                 "The page of the router is not the expected one, so nothing was changed."
             }
             Self::NotConfirmed => {
                 "The change was sent, but the router does not show it. Refresh to see the list."
+            }
+            Self::OtherChanges => {
+                "The router changed more than was asked. Refresh and check the list."
             }
             Self::Refused(reason) => reason,
         })
@@ -130,7 +156,7 @@ pub struct Router {
 }
 
 impl Router {
-    /// Sends nothing yet. `state()` shows whether the password is right.
+    /// Sends nothing yet. `read()` shows whether the password is right.
     pub fn new(address: SocketAddrV4, user: &str, password: &str) -> Result<Self> {
         check_address(address)?;
         let config = Agent::config_builder()
@@ -150,8 +176,7 @@ impl Router {
         })
     }
 
-    pub fn state(&self) -> Result<State> {
-        let access = AccessPage::read(&self.get(ACCESS_PAGE)?)?;
+    pub fn read(&self) -> Result<Snapshot> {
         let mut devices = devices(&self.get(DHCP_PAGE)?);
         for wireless in self::devices(&self.get(WIRELESS_PAGE)?) {
             match devices.iter_mut().find(|known| known.mac == wireless.mac) {
@@ -162,90 +187,79 @@ impl Router {
                 }),
             }
         }
-        Ok(State {
-            mode: access.mode,
-            list: access.list.into_iter().map(|(mac, _)| mac).collect(),
+        // Last, so that it is as new as possible when a change follows.
+        let page = AccessPage::read(&self.get(ACCESS_PAGE)?)?;
+        let state = State {
+            mode: page.mode,
+            list: page.macs(),
             devices,
-        })
-    }
-
-    pub fn add(&self, mac: Mac) -> Result<State> {
-        let page = AccessPage::read(&self.get(ACCESS_PAGE)?)?;
-        if page.mode == Mode::Off {
-            let reason = "Choose Allow listed or Deny listed first.";
-            return Err(RouterError::Refused(reason.to_owned()));
-        }
-        if page.list.iter().any(|(listed, _)| *listed == mac) {
-            return Err(RouterError::Refused(format!(
-                "{mac} is already in the list."
-            )));
-        }
-        let (form, input, button) = page.add;
-        let body = body(&form, button, |index, field| {
-            (index == input).then(|| mac.router_text()).or(sent(field))
-        });
-        self.change(&form.action, &body, |state| state.list.contains(&mac))
-    }
-
-    pub fn remove(&self, mac: Mac) -> Result<State> {
-        let page = AccessPage::read(&self.get(ACCESS_PAGE)?)?;
-        let listed = page.list.iter().find(|(listed, _)| *listed == mac);
-        let Some((_, checkbox)) = listed else {
-            return Err(RouterError::Refused(format!("{mac} is not in the list.")));
         };
-        let (form, button) = page.delete;
-        let body = body(&form, button, |_, field| {
-            if field.kind == "checkbox" {
-                return (field.name == *checkbox).then(|| field.value.clone());
-            }
-            sent(field)
-        });
-        self.change(&form.action, &body, |state| !state.list.contains(&mac))
+        Ok(Snapshot { state, page })
     }
 
-    pub fn set_mode(&self, mode: Mode) -> Result<State> {
-        let page = AccessPage::read(&self.get(ACCESS_PAGE)?)?;
-        if page.mode == mode {
-            return self.state();
+    /// Sends a change once. Then it reads the list until it shows this change and no other.
+    pub fn apply(&self, snapshot: Snapshot, change: Change) -> Result<State> {
+        let Snapshot { mut state, page } = snapshot;
+        if change == Change::SetMode(state.mode) {
+            return Ok(state);
         }
-        let (form, select, button) = page.change_mode;
-        let options = &form.fields[select].options;
-        let value = options
-            .iter()
-            .find(|(_, text)| Mode::from_text(text) == Some(mode))
-            .map(|(value, _)| value.clone())
-            .ok_or(RouterError::UnexpectedPage)?;
-        let body = body(&form, button, |index, field| {
-            (index == select).then(|| value.clone()).or(sent(field))
-        });
-        self.change(&form.action, &body, |state| state.mode == mode)
-    }
-
-    /// Sends a change once, and then reads the list until `is_done`.
-    fn change(&self, action: &str, body: &str, is_done: impl Fn(&State) -> bool) -> Result<State> {
+        let (action, body) = page.request(change)?;
+        match change {
+            Change::Add(mac) => state.list.push(mac),
+            Change::Remove(mac) => state.list.retain(|listed| *listed != mac),
+            Change::SetMode(mode) => state.mode = mode,
+        }
         let request = self
             .agent
-            .post(self.url(action))
+            .post(self.url(&action))
             .header("Authorization", &self.authorization)
             .header("Referer", self.url(ACCESS_PAGE))
             .content_type("application/x-www-form-urlencoded");
         // Without an answer the change can still have arrived, so only the list decides.
-        if let Ok(response) = request.send(body)
+        if let Ok(response) = request.send(&body)
             && response.status() == 401
         {
-            return Err(RouterError::WrongPassword);
+            return Err(RouterError::LoggedOut);
         }
+        let sorted = |mut list: Vec<Mac>| {
+            list.sort();
+            list
+        };
+        let wanted = sorted(state.list.clone());
+        let sent = Instant::now();
+        let mut result = RouterError::NotConfirmed;
         for check in 0..CHECKS {
             if check > 0 {
                 thread::sleep(self.check_delay);
             }
-            match self.state() {
-                Ok(state) if is_done(&state) => return Ok(state),
-                Err(RouterError::WrongPassword) => return Err(RouterError::WrongPassword),
-                _ => {}
+            if sent.elapsed() > LAST_CHECK {
+                break;
             }
+            let page = match self
+                .get(ACCESS_PAGE)
+                .and_then(|html| AccessPage::read(&html))
+            {
+                Ok(page) => page,
+                Err(RouterError::WrongPassword) => return Err(RouterError::LoggedOut),
+                Err(_) => continue,
+            };
+            let list = page.macs();
+            if page.mode == state.mode && sorted(list.clone()) == wanted {
+                state.list = list;
+                return Ok(state);
+            }
+            let is_done = match change {
+                Change::Add(mac) => list.contains(&mac),
+                Change::Remove(mac) => !list.contains(&mac),
+                Change::SetMode(mode) => page.mode == mode,
+            };
+            result = if is_done {
+                RouterError::OtherChanges
+            } else {
+                RouterError::NotConfirmed
+            };
         }
-        Err(RouterError::NotConfirmed)
+        Err(result)
     }
 
     /// The HTML of a page, for `examples/inspect.rs`.
@@ -277,8 +291,8 @@ impl Router {
 /// What the program needs from the page with the list. The numbers are positions of fields.
 struct AccessPage {
     mode: Mode,
-    /// Each address, with the name of its checkbox.
-    list: Vec<(Mac, String)>,
+    /// Each address, with the position of its checkbox in the form that deletes.
+    list: Vec<(Mac, usize)>,
     /// The form, its list of modes and its button.
     change_mode: (Form, usize, usize),
     /// The form, its text field and its button.
@@ -330,27 +344,36 @@ impl AccessPage {
             .options
             .iter()
             .find(|(value, _)| *value == select.value);
-        let mode = Mode::from_text(&chosen?.1)?;
-        let list: Vec<(Mac, String)> = page::rows(html)
-            .into_iter()
-            .filter_map(|row| {
-                let mac = row.cells.iter().find_map(|cell| cell.parse().ok())?;
-                let checkbox = row
-                    .fields
-                    .into_iter()
-                    .find(|field| field.kind == "checkbox")?;
-                Some((mac, checkbox.name))
-            })
+        // When a script chooses the mode later, this program cannot know it.
+        let mode = Mode::from_text(&chosen.filter(|_| select.checked)?.1)?;
+        let rows = page::rows(html).into_iter().filter_map(|row| {
+            let mac: Mac = row.cells.iter().find_map(|cell| cell.parse().ok())?;
+            let checkbox = row
+                .fields
+                .into_iter()
+                .find(|field| field.kind == "checkbox")?;
+            Some((mac, checkbox))
+        });
+        let rows: Vec<_> = rows.collect();
+        // The order says which checkbox belongs to which address, because names can repeat.
+        let boxes = delete.0.fields.iter().enumerate();
+        let boxes: Vec<_> = boxes
+            .filter(|(_, field)| field.kind == "checkbox")
             .collect();
         // The page also says how many there are. Another number means that some were not read.
         let total = delete
             .0
             .fields
             .iter()
-            .find(|field| field.name == "totalNum");
-        if total.is_some_and(|total| total.value.trim() != list.len().to_string()) {
+            .find(|field| field.name == "totalNum")?;
+        if boxes.len() != rows.len() || total.value.trim() != rows.len().to_string() {
             return None;
         }
+        let list = rows
+            .into_iter()
+            .zip(boxes)
+            .map(|((mac, checkbox), (index, field))| (checkbox == *field).then_some((mac, index)))
+            .collect::<Option<Vec<_>>>()?;
         Some(Self {
             mode,
             list,
@@ -358,6 +381,56 @@ impl AccessPage {
             add,
             delete,
         })
+    }
+
+    fn macs(&self) -> Vec<Mac> {
+        self.list.iter().map(|(mac, _)| *mac).collect()
+    }
+
+    /// What a browser would send for `change`: the address of the form, and its body.
+    fn request(&self, change: Change) -> Result<(String, String)> {
+        let refuse = |reason: String| Err(RouterError::Refused(reason));
+        let listed = |mac: Mac| self.list.iter().find(|(listed, _)| *listed == mac);
+        match change {
+            Change::Add(_) if self.mode == Mode::Off => {
+                refuse("Choose Allow listed or Deny listed first.".to_owned())
+            }
+            Change::Add(mac) if listed(mac).is_some() => {
+                refuse(format!("{mac} is already in the list."))
+            }
+            Change::Add(mac) => {
+                let (form, input, button) = &self.add;
+                let body = body(form, *button, |index, field| {
+                    (index == *input).then(|| mac.router_text()).or(sent(field))
+                });
+                Ok((form.action.clone(), body))
+            }
+            Change::Remove(mac) => {
+                let Some((_, checkbox)) = listed(mac) else {
+                    return refuse(format!("{mac} is not in the list."));
+                };
+                let (form, button) = &self.delete;
+                let body = body(form, *button, |index, field| {
+                    if field.kind == "checkbox" {
+                        return (index == *checkbox).then(|| field.value.clone());
+                    }
+                    sent(field)
+                });
+                Ok((form.action.clone(), body))
+            }
+            Change::SetMode(mode) => {
+                let (form, select, button) = &self.change_mode;
+                let mut options = form.fields[*select].options.iter();
+                let value = options
+                    .find(|(_, text)| Mode::from_text(text) == Some(mode))
+                    .map(|(value, _)| value.clone())
+                    .ok_or(RouterError::UnexpectedPage)?;
+                let body = body(form, *button, |index, field| {
+                    (index == *select).then(|| value.clone()).or(sent(field))
+                });
+                Ok((form.action.clone(), body))
+            }
+        }
     }
 }
 
@@ -466,5 +539,36 @@ mod tests {
             encode("submit.htm?a b&هـ"),
             "submit.htm%3Fa+b%26%D9%87%D9%80"
         );
+    }
+
+    /// A page with two addresses. Both checkboxes have the same name.
+    fn page(selected: &str, total: &str) -> String {
+        format!(
+            "<form action=form2WlAc.cgi><select name=m><option value=0>Disable</option>\
+             <option value=1 {selected}>Allow Listed</option><option value=2>Deny Listed</option>\
+             </select><input type=submit value='Apply Changes' name=a><input name=mac>\
+             <input type=submit value=Add name=b></form><form action=form2WlAc.cgi><table>\
+             <tr><td>02000000000A<td><input type=checkbox name=sel value=1></tr>\
+             <tr><td>02000000000B<td><input type=checkbox name=sel value=2></tr></table>\
+             {total}<input type=submit value='Delete Selected' name=d></form>"
+        )
+    }
+
+    const TOTAL: &str = "<input type=hidden name=totalNum value=2>";
+
+    #[test]
+    fn only_one_of_equal_checkboxes_is_sent() {
+        let page = AccessPage::read(&page("selected", TOTAL)).ok().unwrap();
+        let change = Change::Remove("02000000000B".parse().unwrap());
+        let (_, body) = page.request(change).unwrap();
+        assert_eq!(body, "sel=2&totalNum=2&d=Delete+Selected");
+    }
+
+    #[test]
+    fn unclear_pages_are_refused() {
+        // A script could choose the mode later.
+        assert!(AccessPage::read(&page("", TOTAL)).is_err());
+        assert!(AccessPage::read(&page("selected", "")).is_err());
+        assert!(AccessPage::read(&page("selected", &TOTAL.replace('2', "3"))).is_err());
     }
 }

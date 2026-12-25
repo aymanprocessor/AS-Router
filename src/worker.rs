@@ -5,8 +5,11 @@ use std::net::SocketAddrV4;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
 
+use anyhow::Result;
+
+use crate::guard::{self, Verdict};
 use crate::mac::Mac;
-use crate::router::{Mode, Router, RouterError, State};
+use crate::router::{Change, Mode, Router, RouterError, State};
 
 #[derive(Clone, PartialEq, Eq)]
 pub enum Request {
@@ -18,9 +21,13 @@ pub enum Request {
     /// Forgets the password.
     Disconnect,
     Refresh,
-    Add(Mac),
-    Remove(Mac),
-    SetMode(Mode),
+    Change {
+        change: Change,
+        /// The mode that the user saw. The same change means something else in another mode.
+        seen: Mode,
+        /// The devices of which the user knows that they lose the Wi-Fi, after a question.
+        approved: Option<Vec<Mac>>,
+    },
 }
 
 /// By hand, so that the password cannot be printed.
@@ -30,15 +37,21 @@ impl fmt::Debug for Request {
             Self::Connect { address, .. } => write!(f, "Connect({address})"),
             Self::Disconnect => f.write_str("Disconnect"),
             Self::Refresh => f.write_str("Refresh"),
-            Self::Add(mac) => write!(f, "Add({mac})"),
-            Self::Remove(mac) => write!(f, "Remove({mac})"),
-            Self::SetMode(mode) => write!(f, "SetMode({mode:?})"),
+            Self::Change { change, .. } => write!(f, "{change:?}"),
         }
     }
 }
 
 /// The answer to every request except `Disconnect`.
-pub type Reply = Result<State, RouterError>;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reply {
+    Done(State),
+    /// Nothing was sent. The user must agree first, or it is not possible.
+    Ask(State, Verdict),
+    /// Nothing was sent, because the router has another mode than the user saw.
+    ModeChanged(State),
+    Failed(RouterError),
+}
 
 pub struct Worker {
     requests: Sender<Request>,
@@ -48,6 +61,14 @@ pub struct Worker {
 impl Worker {
     /// Starts the thread. It calls `wake` after each reply, and ends when the `Worker` is dropped.
     pub fn start(wake: impl Fn() + Send + 'static) -> Self {
+        Self::start_with(wake, guard::wifi_macs)
+    }
+
+    /// Like `start()`. `own` gives the addresses with which this computer is on the Wi-Fi.
+    pub fn start_with(
+        wake: impl Fn() + Send + 'static,
+        own: impl Fn() -> Result<Vec<Mac>> + Send + 'static,
+    ) -> Self {
         let (requests, received) = channel();
         let (sender, replies) = channel();
         thread::spawn(move || {
@@ -57,8 +78,11 @@ impl Worker {
                     router = None;
                     continue;
                 }
-                let reply = answer(&mut router, request);
-                if reply == Err(RouterError::WrongPassword) {
+                let reply = answer(&mut router, request, &own).unwrap_or_else(Reply::Failed);
+                if matches!(
+                    reply,
+                    Reply::Failed(RouterError::WrongPassword | RouterError::LoggedOut)
+                ) {
                     router = None;
                 }
                 if sender.send(reply).is_err() {
@@ -76,7 +100,11 @@ impl Worker {
     }
 }
 
-fn answer(router: &mut Option<Router>, request: Request) -> Reply {
+fn answer(
+    router: &mut Option<Router>,
+    request: Request,
+    own: impl Fn() -> Result<Vec<Mac>>,
+) -> std::result::Result<Reply, RouterError> {
     if let Request::Connect {
         address,
         user,
@@ -84,19 +112,45 @@ fn answer(router: &mut Option<Router>, request: Request) -> Reply {
     } = &request
     {
         let new = Router::new(*address, user, password)?;
-        let state = new.state()?;
+        let state = new.read()?.state;
         *router = Some(new);
-        return Ok(state);
+        return Ok(Reply::Done(state));
     }
-    let Some(router) = router else {
-        return Err(RouterError::WrongPassword);
+    let router = router.as_ref().ok_or(RouterError::WrongPassword)?;
+    let snapshot = router.read()?;
+    let Request::Change {
+        change,
+        seen,
+        approved,
+    } = request
+    else {
+        return Ok(Reply::Done(snapshot.state));
     };
-    match request {
-        Request::Add(mac) => router.add(mac),
-        Request::Remove(mac) => router.remove(mac),
-        Request::SetMode(mode) => router.set_mode(mode),
-        Request::Refresh | Request::Connect { .. } | Request::Disconnect => router.state(),
+    let state = &snapshot.state;
+    if state.mode != seen {
+        return Ok(Reply::ModeChanged(snapshot.state));
     }
+    // Checked with what the router says now, not with what the window shows.
+    let verdict = if change == Change::SetMode(Mode::Off) {
+        Verdict::Allowed
+    } else {
+        let own = own().map_err(|error| RouterError::Refused(format!("{error:#}")))?;
+        match change {
+            Change::Add(mac) => guard::check_add(state, mac, &own),
+            Change::Remove(mac) => guard::check_remove(state, mac, &own),
+            Change::SetMode(mode) => guard::check_mode(state, mode, &own),
+        }
+    };
+    let is_approved = match &verdict {
+        Verdict::Allowed => true,
+        Verdict::Confirm(lost) => approved
+            .is_some_and(|approved| lost.iter().all(|device| approved.contains(&device.mac))),
+        Verdict::Blocked(_) => false,
+    };
+    if !is_approved {
+        return Ok(Reply::Ask(snapshot.state, verdict));
+    }
+    router.apply(snapshot, change).map(Reply::Done)
 }
 
 #[cfg(test)]
@@ -120,7 +174,7 @@ mod tests {
         worker.send(Request::Refresh);
         assert_eq!(
             worker.replies.recv().unwrap(),
-            Err(RouterError::WrongPassword)
+            Reply::Failed(RouterError::WrongPassword)
         );
     }
 }

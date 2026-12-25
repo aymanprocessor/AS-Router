@@ -20,6 +20,8 @@ pub enum Behavior {
     DropChanges,
     /// Forgets the login when it gets a change.
     LogOutOnChange,
+    /// Deletes everything instead of one address.
+    DeleteAll,
     /// Shows another page.
     StrangePage,
 }
@@ -99,6 +101,7 @@ impl Fake {
                 Behavior::DropChanges => return Ok(()),
                 Behavior::LogOutOnChange => inner.is_logged_out = true,
                 Behavior::IgnoreChanges => {}
+                Behavior::DeleteAll => inner.list.clear(),
                 _ => inner.change(&body),
             }
             return stream
