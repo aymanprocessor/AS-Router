@@ -5,12 +5,17 @@ use eframe::egui::{
     self, Align, Align2, Button, CentralPanel, Color32, CursorIcon, FontId, Frame, Id, Key, Label,
     Layout, Margin, Modal, Panel, PointerButton, Rangef, Rect, ResizeDirection, RichText, Role,
     ScrollArea, Sense, Spinner, Stroke, StrokeKind, TextEdit, Ui, UiBuilder, Vec2, ViewportBuilder,
-    ViewportCommand, WidgetInfo, pos2, text_edit::TextEditState, vec2,
+    ViewportCommand, WidgetInfo, pos2,
+    text::{CCursor, CCursorRange},
+    text_edit::TextEditState,
+    vec2,
 };
 
 use crate::arabic;
 use crate::guard::Verdict;
+use crate::login::{self, Login};
 use crate::mac::Mac;
+use crate::names::{MAX_LENGTH, Names};
 use crate::router::{Change, Device, Mode, RouterError, State, parse_address};
 use crate::theme::{self, ButtonKind};
 use crate::worker::{Reply, Request, Worker};
@@ -25,9 +30,11 @@ const EDGE: f32 = 5.0;
 const SIDEBAR_WIDTH: f32 = 210.0;
 const PAGE_BUTTON_HEIGHT: f32 = 38.0;
 const ROW_HEIGHT: f32 = 68.0;
+/// The height of a row that also shows the name from the router.
+const TALL_ROW_HEIGHT: f32 = 86.0;
 const ROW_PADDING: f32 = 18.0;
 /// The part of a row that belongs to its control, which a long name must not cover.
-const CONTROL_WIDTH: f32 = 130.0;
+const CONTROL_WIDTH: f32 = 150.0;
 
 const MODES: [(Mode, &str); 3] = [
     (Mode::Off, "Off"),
@@ -55,7 +62,7 @@ pub fn show() -> Result<()> {
         Box::new(move |creation| {
             theme::apply(&creation.egui_ctx, Some(font));
             let ctx = creation.egui_ctx.clone();
-            Ok(Box::new(Window {
+            let mut window = Window {
                 page: Page::Connection,
                 page_since: 0.0,
                 is_glass: theme::use_glass_windows(),
@@ -68,8 +75,17 @@ pub fn show() -> Result<()> {
                 waiting: None,
                 message: None,
                 dialog: None,
+                rename: None,
+                names: Names::default(),
+                saves_password: false,
                 worker: Worker::start(move || ctx.request_repaint()),
-            }))
+            };
+            window.fill_login();
+            match Names::default_path().and_then(Names::load) {
+                Ok(names) => window.names = names,
+                Err(error) => window.message = Some((false, format!("{error:#}."))),
+            }
+            Ok(Box::new(window))
         }),
     )
     .map_err(|error| anyhow!("the window failed: {error}"))
@@ -99,6 +115,14 @@ struct Dialog {
     request: Option<Request>,
 }
 
+/// The question for the name of a device.
+struct Rename {
+    mac: Mac,
+    /// The name from the router.
+    router_name: String,
+    text: String,
+}
+
 struct Window {
     page: Page,
     /// When the page was opened.
@@ -118,6 +142,10 @@ struct Window {
     /// The result of the last request, and whether it worked.
     message: Option<(bool, String)>,
     dialog: Option<Dialog>,
+    rename: Option<Rename>,
+    names: Names,
+    /// Whether Windows keeps the password after the next login.
+    saves_password: bool,
     worker: Worker,
 }
 
@@ -175,6 +203,7 @@ impl eframe::App for Window {
             });
         });
         self.draw_dialog(ui);
+        self.draw_rename(ui);
         draw_window_buttons(ui, window);
         // Last, so that the edge wins over what touches it.
         resize_window(ui, window);
@@ -223,10 +252,13 @@ impl Window {
             Reply::Done(state) => {
                 self.set_state(state);
                 let done = match request {
-                    Some(Request::Connect { .. }) => {
+                    Some(Request::Connect { user, password, .. }) => {
+                        // Only now is it sure that the password is right.
+                        let result = self.keep_login(user, password);
                         forget_password(ui.ctx(), &mut self.password);
                         self.open(ui, Page::Devices);
-                        None
+                        self.message = result.err().map(|error| (false, format!("{error:#}.")));
+                        return;
                     }
                     Some(Request::Change { change, .. }) => Some(match change {
                         Change::Add(mac) => {
@@ -266,6 +298,34 @@ impl Window {
                 self.message = Some((false, error.to_string()));
             }
         }
+    }
+
+    /// Fills in what Windows keeps. It is sent only when the user clicks Connect, because another
+    /// network can have another router at the same address.
+    fn fill_login(&mut self) {
+        match login::load(login::TARGET) {
+            Ok(Some(login)) => {
+                self.address = login.address;
+                self.user = login.user;
+                self.password = login.password;
+                self.saves_password = true;
+            }
+            Ok(None) => self.saves_password = false,
+            Err(error) => self.message = Some((false, format!("{error:#}."))),
+        }
+    }
+
+    /// Saves the login that just worked, or deletes the saved one.
+    fn keep_login(&self, user: String, password: String) -> Result<()> {
+        if !self.saves_password {
+            return login::delete(login::TARGET);
+        }
+        let login = Login {
+            address: self.address.trim().to_owned(),
+            user,
+            password,
+        };
+        login::save(login::TARGET, &login)
     }
 
     fn set_state(&mut self, state: State) {
@@ -361,6 +421,7 @@ impl Window {
         }
         let is_free = self.is_free();
         let mut chosen = None;
+        let mut renamed = None;
         for (title, is_wireless) in [("Wi-Fi", true), ("Cable, or not connected", false)] {
             let devices = state.devices.iter();
             let devices: Vec<_> = devices
@@ -374,7 +435,12 @@ impl Window {
                     if index > 0 {
                         draw_separator(ui);
                     }
-                    draw_row(ui, device_name(device), &device_details(device), |ui| {
+                    let details = device_details(device);
+                    let own_name = self.names.get(device.mac);
+                    draw_device_row(ui, device, own_name, &details, |ui| {
+                        if draw_rename_button(ui, device.mac) {
+                            renamed = Some(device.mac);
+                        }
                         if state.list.contains(&device.mac) {
                             let text = RichText::new("In the list").color(theme::SUCCESS);
                             ui.label(text);
@@ -392,6 +458,9 @@ impl Window {
         }
         if let Some(mac) = chosen {
             self.send_change(Change::Add(mac));
+        }
+        if let Some(mac) = renamed {
+            self.ask_name(mac);
         }
     }
 
@@ -446,14 +515,24 @@ impl Window {
             return draw_note(ui, "The list is empty.");
         }
         let mut removed = None;
+        let mut renamed = None;
         draw_group(ui, "In the list", |ui| {
             for (index, mac) in state.list.iter().enumerate() {
                 if index > 0 {
                     draw_separator(ui);
                 }
                 let device = state.devices.iter().find(|device| device.mac == *mac);
-                let name = device.map_or("Not connected now", device_name);
-                draw_row(ui, name, &mac.to_string(), |ui| {
+                let unknown = Device {
+                    name: "Not connected now".to_owned(),
+                    ip: String::new(),
+                    mac: *mac,
+                    is_wireless: false,
+                };
+                let (device, own_name) = (device.unwrap_or(&unknown), self.names.get(*mac));
+                draw_device_row(ui, device, own_name, &mac.to_string(), |ui| {
+                    if draw_rename_button(ui, *mac) {
+                        renamed = Some(*mac);
+                    }
                     ui.push_id(mac, |ui| {
                         if draw_button(ui, "Delete", ButtonKind::Normal, is_free) {
                             removed = Some(*mac);
@@ -465,10 +544,17 @@ impl Window {
         if let Some(mac) = removed {
             self.send_change(Change::Remove(mac));
         }
+        if let Some(mac) = renamed {
+            self.ask_name(mac);
+        }
     }
 
     fn draw_connection(&mut self, ui: &mut Ui) {
-        let description = "The password is not saved. The program forgets it when it closes.";
+        let description = if self.saves_password {
+            "Windows keeps the password, encrypted for your Windows account."
+        } else {
+            "The password is not saved. The program forgets it when it closes."
+        };
         self.draw_header(ui, "Connection", description);
         if self.state.is_some() {
             let mut leaves = false;
@@ -482,11 +568,13 @@ impl Window {
                 self.worker.send(Request::Disconnect);
                 self.state = None;
                 self.message = None;
+                self.fill_login();
             }
             return;
         }
         let is_free = self.waiting.is_none();
         let mut is_entered = false;
+        let mut is_switched = false;
         draw_group(ui, "Router", |ui| {
             ui.add_enabled_ui(is_free, |ui| {
                 draw_row(ui, "Address", "On your home network", |ui| {
@@ -500,8 +588,19 @@ impl Window {
                 draw_row(ui, "Password", "Not the one of the Wi-Fi", |ui| {
                     is_entered |= draw_password(ui, &mut self.password);
                 });
+                draw_separator(ui);
+                let description = "Only this Windows account can read it";
+                draw_row(ui, "Save the password", description, |ui| {
+                    is_switched = ui.checkbox(&mut self.saves_password, "Save").changed();
+                });
             });
         });
+        if is_switched
+            && !self.saves_password
+            && let Err(error) = login::delete(login::TARGET)
+        {
+            self.message = Some((false, format!("{error:#}.")));
+        }
         ui.add_space(18.0);
         let is_ready = is_free && !self.password.is_empty();
         let is_clicked = ui
@@ -530,12 +629,7 @@ impl Window {
 
     fn draw_dialog(&mut self, ui: &Ui) {
         let Some(dialog) = &self.dialog else { return };
-        let frame = Frame::new()
-            .fill(ui.visuals().window_fill)
-            .stroke(Stroke::new(1.0, theme::BORDER))
-            .corner_radius(14)
-            .inner_margin(22);
-        let modal = Modal::new(Id::unique("dialog")).frame(frame);
+        let modal = Modal::new(Id::unique("dialog")).frame(dialog_frame(ui));
         // Some(true) is yes.
         let response = modal.show(ui.ctx(), |ui| {
             ui.set_width(380.0);
@@ -545,7 +639,7 @@ impl Window {
             ui.label(RichText::new(&dialog.text).color(theme::MUTED));
             ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
                 for device in &dialog.lost {
-                    draw_device_line(ui, device);
+                    draw_device_line(ui, device, self.names.get(device.mac));
                 }
             });
             ui.add_space(16.0);
@@ -578,6 +672,115 @@ impl Window {
             self.send(request);
         }
     }
+}
+
+impl Window {
+    fn ask_name(&mut self, mac: Mac) {
+        let mut devices = self.state.iter().flat_map(|state| &state.devices);
+        let router_name = devices.find(|device| device.mac == mac);
+        self.rename = Some(Rename {
+            mac,
+            router_name: router_name.map_or(String::new(), |device| device.name.clone()),
+            text: self.names.get(mac).unwrap_or_default().to_owned(),
+        });
+    }
+
+    fn draw_rename(&mut self, ui: &Ui) {
+        let Some(rename) = &mut self.rename else {
+            return;
+        };
+        let modal = Modal::new(Id::unique("rename")).frame(dialog_frame(ui));
+        // Some(true) is Save.
+        let response = modal.show(ui.ctx(), |ui| {
+            ui.set_width(380.0);
+            let title = RichText::new("Name of the device").font(theme::bold(18.0));
+            ui.label(title.color(theme::TEXT));
+            ui.add_space(6.0);
+            let text =
+                "Only this program shows it. Leave it empty to use the name from the router.";
+            ui.label(RichText::new(text).color(theme::MUTED));
+            ui.add_space(10.0);
+            let field = draw_name_field(ui, &mut rename.text);
+            let is_entered = field.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter));
+            if !is_entered && ui.memory(|memory| memory.focused().is_none()) {
+                field.request_focus();
+            }
+            let from_router = if rename.router_name.is_empty() {
+                rename.mac.to_string()
+            } else {
+                rename.router_name.clone()
+            };
+            draw_line(ui, &from_router, FontId::proportional(12.0), theme::MUTED);
+            ui.add_space(12.0);
+            let mut answer = is_entered.then_some(true);
+            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                if draw_button(ui, "Save", ButtonKind::Main, true) {
+                    answer = Some(true);
+                }
+                if draw_button(ui, "Cancel", ButtonKind::Normal, true) {
+                    answer = Some(false);
+                }
+            });
+            answer
+        });
+        let answer = match response.inner {
+            None if response.should_close() => Some(false),
+            answer => answer,
+        };
+        if let Some(is_saved) = answer
+            && let Some(rename) = self.rename.take()
+            && is_saved
+            && let Err(error) = self.names.set(rename.mac, &rename.text)
+        {
+            self.message = Some((false, format!("{error:#}.")));
+        }
+    }
+}
+
+/// Draws the field for a name. egui cannot show Arabic in a field, so then this draws the text
+/// itself, and the cursor stays at its end.
+fn draw_name_field(ui: &mut Ui, text: &mut String) -> egui::Response {
+    let id = Id::unique("name");
+    let is_arabic = text.chars().any(|letter| letter >= '\u{590}');
+    ui.scope(|ui| {
+        let mut field = TextEdit::singleline(text)
+            .id(id)
+            .char_limit(MAX_LENGTH)
+            .margin(vec2(10.0, 8.0))
+            .desired_width(f32::INFINITY);
+        if is_arabic {
+            field = field.text_color(Color32::TRANSPARENT);
+            ui.visuals_mut().text_cursor.stroke.color = Color32::TRANSPARENT;
+            let end = CCursorRange::one(CCursor::new(usize::MAX));
+            if let Some(mut state) = TextEditState::load(ui.ctx(), id) {
+                state.cursor.set_char_range(Some(end));
+                state.store(ui.ctx(), id);
+            }
+        }
+        let response = ui.add(field);
+        if is_arabic {
+            let inside = response.rect.shrink2(vec2(10.0, 4.0));
+            let painter = ui.painter().with_clip_rect(inside);
+            let line = arabic::layout(&painter, text, 15.0, f32::INFINITY);
+            let top = inside.center().y - line.height() / 2.0;
+            line.draw(&painter, pos2(inside.right() - 2.0, top), theme::TEXT);
+            let left = inside.right() - 4.0 - line.width(&painter);
+            let cursor = Stroke::new(1.5, theme::TEXT);
+            if response.has_focus() {
+                painter.vline(left.max(inside.left() + 1.0), inside.y_range(), cursor);
+            }
+        }
+        response
+    })
+    .inner
+}
+
+fn dialog_frame(ui: &Ui) -> Frame {
+    Frame::new()
+        .fill(ui.visuals().window_fill)
+        .stroke(Stroke::new(1.0, theme::BORDER))
+        .corner_radius(14)
+        .inner_margin(22)
 }
 
 const OFF_NOTE: &str = "The router takes new addresses only while the list is on. \
@@ -681,12 +884,19 @@ fn draw_text(
     line.draw(&painter, pos2(right, top), color);
 }
 
+/// Draws one line in a dialog.
+fn draw_line(ui: &mut Ui, text: &str, font: FontId, color: Color32) {
+    let size = vec2(ui.available_width(), 24.0);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    draw_text(ui, rect.left_center(), rect.width(), text, font, color);
+}
+
 /// Draws a device in a dialog.
-fn draw_device_line(ui: &mut Ui, device: &Device) {
+fn draw_device_line(ui: &mut Ui, device: &Device, own_name: Option<&str>) {
     let size = vec2(ui.available_width(), 26.0);
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let left = rect.left_center();
-    let name = device_name(device);
+    let name = own_name.unwrap_or(device_name(device));
     let half = rect.width() / 2.0;
     draw_text(ui, left, half - 8.0, name, theme::bold(14.0), theme::TEXT);
     let font = FontId::proportional(13.0);
@@ -759,22 +969,72 @@ fn draw_group(ui: &mut Ui, title: &str, add_rows: impl FnOnce(&mut Ui)) {
 
 /// Draws a name and its description on the left, and a control on the right.
 fn draw_row(ui: &mut Ui, title: &str, description: &str, add_control: impl FnOnce(&mut Ui)) {
-    let size = vec2(ui.available_width(), ROW_HEIGHT);
+    let lines = [
+        (-10.0, title, theme::bold(15.0), theme::TEXT),
+        (11.0, description, FontId::proportional(13.0), theme::MUTED),
+    ];
+    draw_lines(ui, ROW_HEIGHT, &lines, add_control);
+}
+
+/// Draws a device. The name from the router is smaller when the user gave another one.
+fn draw_device_row(
+    ui: &mut Ui,
+    device: &Device,
+    own_name: Option<&str>,
+    details: &str,
+    add_control: impl FnOnce(&mut Ui),
+) {
+    let router_name = device_name(device);
+    let Some(own_name) = own_name.filter(|name| *name != router_name) else {
+        return draw_row(ui, router_name, details, add_control);
+    };
+    let lines = [
+        (-20.0, own_name, theme::bold(15.0), theme::TEXT),
+        (0.0, router_name, FontId::proportional(12.0), theme::MUTED),
+        (20.0, details, FontId::proportional(13.0), theme::MUTED),
+    ];
+    draw_lines(ui, TALL_ROW_HEIGHT, &lines, add_control);
+}
+
+/// Draws a row. Each line has its distance from the middle, its text, its font and its color.
+fn draw_lines(
+    ui: &mut Ui,
+    height: f32,
+    lines: &[(f32, &str, FontId, Color32)],
+    add_control: impl FnOnce(&mut Ui),
+) {
+    let size = vec2(ui.available_width(), height);
     let (row, _) = ui.allocate_exact_size(size, Sense::hover());
     let inside = row.shrink2(vec2(ROW_PADDING, 0.0));
     let middle = inside.left_center();
     let width = inside.width() - CONTROL_WIDTH;
-    for (offset, text, font, color) in [
-        (-10.0, title, theme::bold(15.0), theme::TEXT),
-        (11.0, description, FontId::proportional(13.0), theme::MUTED),
-    ] {
-        draw_text(ui, middle + vec2(0.0, offset), width, text, font, color);
+    for (offset, text, font, color) in lines {
+        let left_center = middle + vec2(0.0, *offset);
+        draw_text(ui, left_center, width, text, font.clone(), *color);
     }
     let layout = Layout::right_to_left(Align::Center);
     ui.scope_builder(UiBuilder::new().max_rect(inside).layout(layout), |ui| {
         ui.spacing_mut().item_spacing.x = 12.0;
         add_control(ui);
     });
+}
+
+/// Draws the pencil of a device, and returns whether it was clicked.
+fn draw_rename_button(ui: &mut Ui, mac: Mac) -> bool {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
+    let id = ui.scope_id().with(("rename", mac));
+    let response = ui.interact(rect, id, Sense::click());
+    let response = response.on_hover_cursor(CursorIcon::PointingHand);
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Rename"));
+    let color = theme::button(ui, rect, &response, ButtonKind::Flat);
+    let (center, font) = (rect.center(), theme::icon(17.0));
+    ui.painter()
+        .text(center, Align2::CENTER_CENTER, "\u{e3b4}", font, color);
+    if response.has_focus() {
+        let ring = Stroke::new(1.5, theme::TEXT);
+        ui.painter().rect_stroke(rect, 9, ring, StrokeKind::Inside);
+    }
+    response.on_hover_text("Rename").clicked()
 }
 
 fn draw_separator(ui: &mut Ui) {

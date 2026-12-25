@@ -2,7 +2,9 @@
 
 pub mod arabic;
 pub mod guard;
+pub mod login;
 pub mod mac;
+pub mod names;
 pub mod page;
 pub mod router;
 pub mod theme;
