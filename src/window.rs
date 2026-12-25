@@ -75,6 +75,7 @@ pub fn show() -> Result<()> {
                 is_stale: false,
                 waiting: None,
                 message: None,
+                message_device: None,
                 dialog: None,
                 allow: None,
                 step: None,
@@ -230,6 +231,8 @@ struct Window {
     waiting: Option<Request>,
     /// The result of the last request, and whether it worked.
     message: Option<(bool, String)>,
+    /// The device that the message is about, if it does not say so itself.
+    message_device: Option<Mac>,
     dialog: Option<Dialog>,
     allow: Option<AllowDialog>,
     /// What the router does now, while it gets several changes.
@@ -309,12 +312,14 @@ impl Window {
             self.page = page;
             self.page_since = ui.input(|input| input.time);
             self.message = None;
+            self.message_device = None;
         }
     }
 
     fn send(&mut self, request: Request) {
         if self.waiting.is_none() {
             self.message = None;
+            self.message_device = None;
             self.worker.send(request.clone());
             self.waiting = Some(request);
         }
@@ -430,13 +435,16 @@ impl Window {
                 let text = match step {
                     Step::TurnOff | Step::TurnOn => error.to_string(),
                     Step::Add(mac, ..) => {
-                        let name = self.name_of(mac);
+                        self.message_device = Some(mac);
                         let off = if plan.seen == Mode::DenyListed {
                             " The mode is Off now."
                         } else {
                             ""
                         };
-                        format!("Allow listed was not turned on. Stopped at {name}: {error}{off}")
+                        format!(
+                            "Allow listed was not turned on, because this device was not \
+                             added.{off} {error}"
+                        )
                     }
                 };
                 self.message = Some((false, text));
@@ -557,13 +565,18 @@ impl Window {
         if let Some(step) = self.step {
             let text = match step {
                 Step::TurnOff => "Turning the list off, so that no device is denied.".to_owned(),
-                Step::Add(mac, number, count) => {
-                    format!("Adding {number} of {count}: {}", self.name_of(mac))
-                }
+                Step::Add(_, number, count) => format!("Adding {number} of {count}:"),
                 Step::TurnOn => "Turning on Allow listed.".to_owned(),
             };
             ui.add_space(6.0);
-            draw_line(ui, &text, theme::bold(14.0), theme::TEXT);
+            ui.label(
+                RichText::new(text)
+                    .font(theme::bold(14.0))
+                    .color(theme::TEXT),
+            );
+            if let Step::Add(mac, ..) = step {
+                self.draw_name(ui, mac);
+            }
         }
         if matches!(
             self.waiting,
@@ -583,7 +596,16 @@ impl Window {
                 theme::ERROR
             };
             ui.colored_label(color, text);
+            if let Some(mac) = self.message_device {
+                self.draw_name(ui, mac);
+            }
         }
+    }
+
+    /// Draws the name of a device on its own line, because a name can be Arabic.
+    fn draw_name(&self, ui: &mut Ui, mac: Mac) {
+        let name = self.name_of(mac);
+        draw_line(ui, &name, theme::bold(14.0), theme::TEXT);
     }
 
     fn draw_devices(&mut self, ui: &mut Ui) {
@@ -1140,10 +1162,10 @@ fn draw_choice(ui: &mut Ui, choice: &mut Choice, names: &Names, seen: Mode) {
         color,
     );
     let box_rect = Rect::from_center_size(rect.left_center() + vec2(12.0, 0.0), Vec2::splat(20.0));
-    ui.scope_builder(UiBuilder::new().max_rect(box_rect), |ui| {
-        ui.add_enabled_ui(is_free, |ui| {
-            ui.checkbox(&mut choice.is_chosen, "");
-        });
+    // A child that takes no space, because the line has its space already.
+    let mut child = ui.new_child(UiBuilder::new().max_rect(box_rect));
+    child.add_enabled_ui(is_free, |ui| {
+        ui.checkbox(&mut choice.is_chosen, "");
     });
     let left = rect.left_center() + vec2(34.0, 0.0);
     let width = note.left() - left.x - 12.0;
