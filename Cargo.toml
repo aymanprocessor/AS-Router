@@ -8,3 +8,4 @@ name = "router_mac"
 
 [dependencies]
 anyhow = "1.0.105"
+ureq = { version = "3.6.0", default-features = false }
