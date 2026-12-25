@@ -308,7 +308,7 @@ impl AccessPage {
     }
 
     fn find(html: &str) -> Option<Self> {
-        let forms: Vec<Form> = page::forms(html)
+        let mut forms: Vec<Form> = page::forms(html)
             .into_iter()
             .filter(|form| {
                 form.action
@@ -316,6 +316,9 @@ impl AccessPage {
                     .starts_with(ACCESS_ACTION)
             })
             .collect();
+        for field in forms.iter_mut().flat_map(|form| &mut form.fields) {
+            choose_by_script(html, field)?;
+        }
         let button = |form: &Form, text: &str| {
             let is_button = |field: &Field| field.kind == "submit" && field.value.trim() == text;
             form.fields.iter().position(is_button)
@@ -344,7 +347,7 @@ impl AccessPage {
             .options
             .iter()
             .find(|(value, _)| *value == select.value);
-        // When a script chooses the mode later, this program cannot know it.
+        // Without a clear choice this program cannot know the mode.
         let mode = Mode::from_text(&chosen.filter(|_| select.checked)?.1)?;
         let rows = page::rows(html).into_iter().filter_map(|row| {
             let mac: Mac = row.cells.iter().find_map(|cell| cell.parse().ok())?;
@@ -460,6 +463,31 @@ fn devices(html: &str) -> Vec<Device> {
     devices
 }
 
+/// The DSL-224 marks no option as selected. A script at the end of the page chooses it, with a
+/// line such as `document.formWlAcAdd.wlanAcEnabled.selectedIndex=0;`. None if that is unclear.
+fn choose_by_script(html: &str, field: &mut Field) -> Option<()> {
+    if field.options.is_empty() {
+        return Some(());
+    }
+    let target = format!(".{}.selectedIndex", field.name);
+    let mut choices = html.lines().filter_map(|line| {
+        let (start, value) = line.trim().split_once('=')?;
+        // `==` compares, and does not choose.
+        let is_choice = start.trim_end().ends_with(&target) && !value.starts_with('=');
+        is_choice.then(|| (start.starts_with("document."), value))
+    });
+    let Some((is_plain, value)) = choices.next() else {
+        return Some(());
+    };
+    if !is_plain || choices.next().is_some() {
+        return None;
+    }
+    let index: usize = value.trim().trim_end_matches(';').trim().parse().ok()?;
+    field.value = field.options.get(index)?.0.clone();
+    field.checked = true;
+    Some(())
+}
+
 /// What a browser sends for a field that nobody touched.
 fn sent(field: &Field) -> Option<String> {
     let is_sent = match &*field.kind {
@@ -570,5 +598,31 @@ mod tests {
         assert!(AccessPage::read(&page("", TOTAL)).is_err());
         assert!(AccessPage::read(&page("selected", "")).is_err());
         assert!(AccessPage::read(&page("selected", &TOTAL.replace('2', "3"))).is_err());
+    }
+
+    #[test]
+    fn a_script_can_choose_the_mode() {
+        let read = |script: &str| {
+            let html = page("", TOTAL) + "\n<script>\n" + script + "\n</script>";
+            AccessPage::read(&html).ok()
+        };
+        let choice = "document.f.m.selectedIndex=2;";
+        let page = read(choice).unwrap();
+        assert_eq!(page.mode, Mode::DenyListed);
+        // The mode goes with the address, so adding must not turn the list off.
+        let change = Change::Add("02000000000C".parse().unwrap());
+        assert_eq!(
+            page.request(change).unwrap().1,
+            "m=2&mac=02000000000C&b=Add"
+        );
+        for unclear in [
+            "if (document.f.m.selectedIndex == 2) {",
+            "// document.f.m.selectedIndex=2;",
+            "document.f.m.selectedIndex=mode;",
+            "document.f.m.selectedIndex=3;",
+            &format!("{choice}\n{choice}"),
+        ] {
+            assert!(read(unclear).is_none(), "{unclear}");
+        }
     }
 }

@@ -21,7 +21,13 @@ fn main() -> Result<()> {
     router.check_delay = Duration::ZERO;
     for name in ["wlactrl.htm", "wlclients.htm", "dhcpclients.htm"] {
         println!("== {name}");
-        let html = router.page(name)?;
+        let html = match router.page(name) {
+            Ok(html) => html,
+            Err(error) => {
+                println!("not read: {error}");
+                continue;
+            }
+        };
         for form in page::forms(&html) {
             println!("form {}", form.action);
             for field in form.fields {
@@ -48,8 +54,23 @@ fn main() -> Result<()> {
             let fields: Vec<_> = row.fields.iter().map(|field| &field.name).collect();
             println!("row {cells:?} {fields:?}");
         }
-        for script in ["document.write", ".disabled", "totalNum"] {
-            println!("{script}: {}", html.matches(script).count());
+        println!("{} bytes", html.len());
+        // How the scripts of the page fill it in. Only this page, which holds no names.
+        if name == "wlactrl.htm" {
+            for line in html.lines().map(str::trim) {
+                let words = [
+                    "document.",
+                    "elect",
+                    "ode",
+                    "otal",
+                    "isable",
+                    "<form",
+                    "<input",
+                ];
+                if words.iter().any(|word| line.contains(word)) {
+                    println!("| {}", hide_macs(line));
+                }
+            }
         }
     }
     match router.read().map(|snapshot| snapshot.state) {
@@ -82,6 +103,22 @@ fn shape(cell: &str, has_device: bool) -> String {
     } else {
         format!("<{} letters>", cell.chars().count())
     }
+}
+
+/// Replaces every 12 hexadecimal digits in a row.
+fn hide_macs(line: &str) -> String {
+    let mut result = String::new();
+    let mut digits = String::new();
+    for letter in line.chars().chain(['\n']) {
+        if letter.is_ascii_hexdigit() {
+            digits.push(letter);
+            continue;
+        }
+        result.push_str(if digits.len() == 12 { "<mac>" } else { &digits });
+        digits.clear();
+        result.push(letter);
+    }
+    result.trim_end().to_owned()
 }
 
 /// Reads the password without showing it.

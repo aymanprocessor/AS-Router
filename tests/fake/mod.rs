@@ -143,6 +143,8 @@ impl Inner {
         if find("setFilterMode").is_some() {
             self.mode = find("wlanAcEnabled").unwrap().parse().unwrap();
         } else if find("addFilterMac").is_some() && self.mode != 0 {
+            // The form has the mode too. A browser sends the one that the page shows.
+            self.mode = find("wlanAcEnabled").unwrap().parse().unwrap();
             self.list.push(find("mac").unwrap().to_owned());
         } else if find("deleteSelFilterMac").is_some() {
             let mut index = 0;
@@ -157,10 +159,7 @@ impl Inner {
         let options: String = ["Disable", "Allow Listed", "Deny Listed"]
             .iter()
             .enumerate()
-            .map(|(index, name)| {
-                let selected = if index == self.mode { "selected" } else { "" };
-                format!("<option value={index} {selected}>{name}</option>")
-            })
+            .map(|(index, name)| format!("<option value={index} >{name}</option>"))
             .collect();
         let rows: String = self
             .list
@@ -176,7 +175,9 @@ impl Inner {
         format!(
             r#"<html><script>var mode = "<form action=none>";</script><table><tr><td>
             <form action=form2WlAc.cgi method=POST name="formWlAcAdd">
-            <select name="wlanAcEnabled" onChange="update()">{options}</select>
+            <!-- <input type="checkbox" name="wlanAcEnabled" value="ON"> -->
+            <select size="1" name="wlanAcEnabled" onclick="updateState()">{options}</select>
+            <INPUT TYPE="HIDDEN" NAME="checkWPS2" VALUE="1">
             <input type="submit" value="Apply Changes" name="setFilterMode">
             <table><tr><td>MAC Address:</td><td><input type="text" name="mac" maxlength="12">
             </td><td>(ex. 00E086710502)</td></tr></table>
@@ -189,8 +190,13 @@ impl Inner {
             <input type="submit" value="Delete Selected" name="deleteSelFilterMac">
             <input type="submit" value="Delete All" name="deleteAllFilterMac">
             <input type="hidden" value="Send" name="submit.htm?wlactrl.htm"></form>
-            </td></tr></table></html>"#,
+            </td></tr></table><script>
+            wlanMode=0;
+            if (document.formWlAcAdd.wlanAcEnabled.selectedIndex == 1) {{ updateState(); }}
+            document.formWlAcAdd.wlanAcEnabled.selectedIndex={mode};
+            </script></html>"#,
             count = self.list.len(),
+            mode = self.mode,
         )
     }
 }
