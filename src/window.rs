@@ -1,0 +1,952 @@
+//! The window. Its look is the one of the settings window of AS OCR Tools.
+
+use anyhow::{Result, anyhow};
+use eframe::egui::{
+    self, Align, Align2, Button, CentralPanel, Color32, CursorIcon, FontId, Frame, Id, Key, Label,
+    Layout, Margin, Modal, Panel, PointerButton, Rangef, Rect, ResizeDirection, RichText, Role,
+    ScrollArea, Sense, Spinner, Stroke, StrokeKind, TextEdit, Ui, UiBuilder, Vec2, ViewportBuilder,
+    ViewportCommand, WidgetInfo, pos2, vec2,
+};
+
+use crate::arabic;
+use crate::guard::{self, Verdict};
+use crate::mac::Mac;
+use crate::router::{Device, Mode, RouterError, State, parse_address};
+use crate::theme::{self, ButtonKind};
+use crate::worker::{Request, Worker};
+
+const WINDOW_SIZE: [f32; 2] = [900.0, 640.0];
+const MIN_WINDOW_SIZE: [f32; 2] = [760.0, 440.0];
+/// The strip at the top that moves the window.
+const TITLE_HEIGHT: f32 = 48.0;
+/// How near to its edge the mouse can resize the window.
+const EDGE: f32 = 5.0;
+const SIDEBAR_WIDTH: f32 = 210.0;
+const PAGE_BUTTON_HEIGHT: f32 = 38.0;
+const ROW_HEIGHT: f32 = 68.0;
+const ROW_PADDING: f32 = 18.0;
+/// The part of a row that belongs to its control, which a long name must not cover.
+const CONTROL_WIDTH: f32 = 130.0;
+
+const MODES: [(Mode, &str); 3] = [
+    (Mode::Off, "Off"),
+    (Mode::AllowListed, "Allow listed"),
+    (Mode::DenyListed, "Deny listed"),
+];
+
+/// Shows the window until the user closes it.
+pub fn show() -> Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: ViewportBuilder::default()
+            .with_inner_size(WINDOW_SIZE)
+            .with_min_inner_size(MIN_WINDOW_SIZE)
+            // The window draws its own title bar.
+            .with_decorations(false)
+            .with_transparent(true),
+        renderer: eframe::Renderer::Glow,
+        centered: true,
+        ..Default::default()
+    };
+    let font = arabic::load_font("segoeui.ttf")?;
+    eframe::run_native(
+        "Router MAC",
+        options,
+        Box::new(move |creation| {
+            theme::apply(&creation.egui_ctx, Some(font));
+            let ctx = creation.egui_ctx.clone();
+            Ok(Box::new(Window {
+                page: Page::Connection,
+                page_since: 0.0,
+                is_glass: theme::use_glass_windows(),
+                address: "192.168.1.1".to_owned(),
+                user: "admin".to_owned(),
+                password: String::new(),
+                new_mac: String::new(),
+                state: None,
+                waiting: None,
+                message: None,
+                dialog: None,
+                worker: Worker::start(move || ctx.request_repaint()),
+            }))
+        }),
+    )
+    .map_err(|error| anyhow!("the window failed: {error}"))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Page {
+    Devices,
+    List,
+    Connection,
+}
+
+/// The pages in the sidebar: icon and name.
+const PAGES: [(Page, &str, &str); 3] = [
+    (Page::Devices, "\u{eba4}", "Devices"),
+    (Page::List, "\u{e2f2}", "Access list"),
+    (Page::Connection, "\u{e4ea}", "Connection"),
+];
+
+/// A question before a change, or the reason why it is not possible.
+struct Dialog {
+    title: String,
+    text: String,
+    /// The devices that lose the Wi-Fi.
+    lost: Vec<Device>,
+    /// What to send when the user agrees. Without it there is nothing to agree to.
+    request: Option<Request>,
+}
+
+struct Window {
+    page: Page,
+    /// When the page was opened.
+    page_since: f64,
+    /// Whether Windows draws the blurred desktop behind the window.
+    is_glass: bool,
+    address: String,
+    user: String,
+    password: String,
+    new_mac: String,
+    /// What the router said last. `None` while there is no connection.
+    state: Option<State>,
+    /// The request that the router has not answered yet.
+    waiting: Option<Request>,
+    /// The result of the last request, and whether it worked.
+    message: Option<(bool, String)>,
+    dialog: Option<Dialog>,
+    worker: Worker,
+}
+
+impl eframe::App for Window {
+    /// Nothing, so that the glass shows.
+    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
+        [0.0; 4]
+    }
+
+    fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+        self.receive(ui);
+        // The sidebar is the clearest glass. The page is darker, because it has more text.
+        let (window, accent) = (ui.max_rect(), theme::accent(ui));
+        let sidebar = window.with_max_x(window.left() + SIDEBAR_WIDTH);
+        let page = window.with_min_x(sidebar.right());
+        for (part, opacity) in [(sidebar, 0.45), (page, 0.78)] {
+            let opacity = if self.is_glass { opacity } else { 1.0 };
+            let color = theme::BACKGROUND.gamma_multiply(opacity);
+            ui.painter().rect_filled(part, 0, color);
+        }
+        theme::ambient_light(ui.painter(), window, accent);
+        // Before everything else, so that what lies on the strip still gets its clicks.
+        move_window(ui, window.with_max_y(window.top() + TITLE_HEIGHT));
+
+        Panel::left("pages")
+            .exact_size(SIDEBAR_WIDTH)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(Frame::new().inner_margin(12))
+            .show(ui, |ui| self.draw_sidebar(ui));
+        let title = Margin {
+            top: TITLE_HEIGHT as i8,
+            ..Margin::ZERO
+        };
+        let frame = Frame::new().inner_margin(title);
+        CentralPanel::default().frame(frame).show(ui, |ui| {
+            // Each page keeps its own place.
+            let scroll = ScrollArea::vertical().id_salt(self.page as u8);
+            scroll.auto_shrink(false).show(ui, |ui| {
+                Frame::new()
+                    .inner_margin(Margin {
+                        top: 4,
+                        ..Margin::symmetric(32, 26)
+                    })
+                    .show(ui, |ui| {
+                        let appeared = theme::progress(ui.ctx(), self.page_since);
+                        ui.multiply_opacity(appeared);
+                        ui.add_space((1.0 - appeared) * 14.0);
+                        match self.page {
+                            Page::Devices => self.draw_devices(ui),
+                            Page::List => self.draw_list(ui),
+                            Page::Connection => self.draw_connection(ui),
+                        }
+                    });
+            });
+        });
+        self.draw_dialog(ui);
+        draw_window_buttons(ui, window);
+        // Last, so that the edge wins over what touches it.
+        resize_window(ui, window);
+    }
+}
+
+impl Window {
+    fn open(&mut self, ui: &Ui, page: Page) {
+        if self.page != page {
+            self.page = page;
+            self.page_since = ui.input(|input| input.time);
+            self.message = None;
+        }
+    }
+
+    fn send(&mut self, request: Request) {
+        if self.waiting.is_none() {
+            self.message = None;
+            self.worker.send(request.clone());
+            self.waiting = Some(request);
+        }
+    }
+
+    /// Takes the answer of the router, if there is one.
+    fn receive(&mut self, ui: &Ui) {
+        let Ok(reply) = self.worker.replies.try_recv() else {
+            return;
+        };
+        let request = self.waiting.take();
+        match reply {
+            Ok(state) => {
+                self.state = Some(state);
+                let done = match request {
+                    Some(Request::Connect { .. }) => {
+                        self.password.clear();
+                        self.open(ui, Page::Devices);
+                        None
+                    }
+                    Some(Request::Add(mac)) => {
+                        self.new_mac.clear();
+                        Some(format!("{mac} is now in the list of the router."))
+                    }
+                    Some(Request::Remove(mac)) => Some(format!("{mac} is no longer in the list.")),
+                    Some(Request::SetMode(mode)) => {
+                        Some(format!("The router now uses: {}.", mode_name(mode)))
+                    }
+                    _ => None,
+                };
+                self.message = done.map(|text| (true, text));
+            }
+            Err(error) => {
+                if error == RouterError::WrongPassword {
+                    self.state = None;
+                    self.open(ui, Page::Connection);
+                }
+                self.message = Some((false, error.to_string()));
+            }
+        }
+    }
+
+    /// Sends a change at once, asks first, or explains why not.
+    fn ask(&mut self, title: String, verdict: Verdict, request: Request) {
+        self.dialog = Some(match verdict {
+            Verdict::Allowed => return self.send(request),
+            Verdict::Confirm(lost) => Dialog {
+                title,
+                text: if lost.is_empty() {
+                    "No device that is connected now loses the Wi-Fi.".to_owned()
+                } else {
+                    "These devices lose the Wi-Fi:".to_owned()
+                },
+                lost,
+                request: Some(request),
+            },
+            Verdict::Blocked(reason) => blocked(reason.to_owned()),
+        });
+    }
+
+    fn change_mode(&mut self, mode: Mode) {
+        let Some(state) = &self.state else { return };
+        let verdict = match guard::wifi_macs() {
+            Ok(own) => guard::check_mode(state, mode, &own),
+            // Without these addresses nobody knows whether this computer loses the Wi-Fi.
+            Err(_) if mode == Mode::Off => Verdict::Allowed,
+            Err(error) => {
+                self.dialog = Some(blocked(format!("{error:#}")));
+                return;
+            }
+        };
+        let title = format!("Change to {}?", mode_name(mode));
+        self.ask(title, verdict, Request::SetMode(mode));
+    }
+
+    fn add(&mut self, mac: Mac) {
+        self.check(mac, guard::check_add, "Deny", Request::Add(mac));
+    }
+
+    fn remove(&mut self, mac: Mac) {
+        self.check(mac, guard::check_remove, "Delete", Request::Remove(mac));
+    }
+
+    fn check(
+        &mut self,
+        mac: Mac,
+        check: fn(&State, Mac, &[Mac]) -> Verdict,
+        verb: &str,
+        request: Request,
+    ) {
+        let Some(state) = &self.state else { return };
+        match guard::wifi_macs() {
+            Ok(own) => {
+                let verdict = check(state, mac, &own);
+                self.ask(format!("{verb} {mac}?"), verdict, request);
+            }
+            Err(error) => self.dialog = Some(blocked(format!("{error:#}"))),
+        }
+    }
+
+    fn draw_sidebar(&mut self, ui: &mut Ui) {
+        // Selectable text would not let the mouse move the window.
+        ui.style_mut().interaction.selectable_labels = false;
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            ui.add_space(8.0);
+            let icon = RichText::new("\u{e40c}").font(theme::icon(22.0));
+            ui.label(icon.color(theme::accent(ui)));
+            let title = RichText::new("Router MAC").font(theme::bold(18.0));
+            ui.label(title.color(theme::TEXT));
+        });
+        ui.add_space(14.0);
+        // The mark of the open page slides from one page to the next.
+        let index = PAGES.iter().position(|(page, ..)| *page == self.page);
+        let id = ui.scope_id().with("mark");
+        let index = theme::glide(ui.ctx(), id, index.unwrap_or(0) as f32);
+        let step = PAGE_BUTTON_HEIGHT + ui.spacing().item_spacing.y;
+        let top = ui.cursor().min + vec2(0.0, index * step);
+        let size = vec2(ui.available_width(), PAGE_BUTTON_HEIGHT);
+        draw_mark(ui, Rect::from_min_size(top, size));
+        for (page, icon, name) in PAGES {
+            if draw_page_button(ui, icon, name, page == self.page) {
+                self.open(ui, page);
+            }
+        }
+        ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.add_space(8.0);
+                let (text, color) = if self.state.is_some() {
+                    ("Connected", theme::SUCCESS)
+                } else {
+                    ("Not connected", theme::DISABLED)
+                };
+                let (dot, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                ui.painter().circle_filled(dot.center(), 4.0, color);
+                ui.label(RichText::new(text).size(13.0).color(theme::MUTED));
+            });
+        });
+    }
+
+    /// Draws the title of a page, with Refresh when there is something to refresh.
+    fn draw_header(&mut self, ui: &mut Ui, title: &str, description: &str) {
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                let title = RichText::new(title).font(theme::bold(26.0));
+                ui.label(title.color(theme::TEXT));
+                ui.label(RichText::new(description).color(theme::MUTED));
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if self.waiting.is_some() {
+                    ui.add(Spinner::new().size(20.0).color(theme::accent(ui)));
+                } else if self.state.is_some() && ui.button("Refresh").clicked() {
+                    self.send(Request::Refresh);
+                }
+            });
+        });
+        if let Some((is_success, text)) = &self.message {
+            ui.add_space(8.0);
+            let color = if *is_success {
+                theme::SUCCESS
+            } else {
+                theme::ERROR
+            };
+            ui.colored_label(color, text);
+        }
+    }
+
+    fn draw_devices(&mut self, ui: &mut Ui) {
+        self.draw_header(ui, "Devices", "The devices that the router knows now.");
+        let Some(state) = self.state.clone() else {
+            return self.draw_not_connected(ui);
+        };
+        if !state.can_add() {
+            draw_note(ui, OFF_NOTE);
+        }
+        if state.devices.is_empty() {
+            return draw_note(ui, "The router shows no devices.");
+        }
+        let mut chosen = None;
+        for (title, is_wireless) in [("Wi-Fi", true), ("Cable, or not connected", false)] {
+            let devices = state.devices.iter();
+            let devices: Vec<_> = devices
+                .filter(|device| device.is_wireless == is_wireless)
+                .collect();
+            if devices.is_empty() {
+                continue;
+            }
+            draw_group(ui, title, |ui| {
+                for (index, device) in devices.into_iter().enumerate() {
+                    if index > 0 {
+                        draw_separator(ui);
+                    }
+                    draw_row(ui, device_name(device), &device_details(device), |ui| {
+                        if state.list.contains(&device.mac) {
+                            let text = RichText::new("In the list").color(theme::SUCCESS);
+                            ui.label(text);
+                            return;
+                        }
+                        let can_add = state.can_add() && self.waiting.is_none();
+                        ui.push_id(device.mac, |ui| {
+                            if draw_button(ui, "Add", ButtonKind::Main, can_add) {
+                                chosen = Some(device.mac);
+                            }
+                        });
+                    });
+                }
+            });
+        }
+        if let Some(mac) = chosen {
+            self.add(mac);
+        }
+    }
+
+    fn draw_list(&mut self, ui: &mut Ui) {
+        let description = "Which devices can use the Wi-Fi. A cable always works.";
+        self.draw_header(ui, "Access list", description);
+        let Some(state) = self.state.clone() else {
+            return self.draw_not_connected(ui);
+        };
+        let is_free = self.waiting.is_none();
+        let mut mode = state.mode;
+        draw_group(ui, "Mode", |ui| {
+            let description = match mode {
+                Mode::Off => "Every device can connect",
+                Mode::AllowListed => "Only the devices in the list can connect",
+                Mode::DenyListed => "The devices in the list cannot connect",
+            };
+            draw_row(ui, mode_name(mode), description, |ui| {
+                ui.add_enabled_ui(is_free, |ui| draw_modes(ui, &mut mode));
+            });
+        });
+        if mode != state.mode {
+            self.change_mode(mode);
+        }
+
+        let mut added = None;
+        draw_group(ui, "Add an address", |ui| {
+            let description = "Such as AA:BB:CC:DD:EE:F0";
+            draw_row(ui, "MAC address", description, |ui| {
+                let is_ready = is_free && state.can_add() && !self.new_mac.trim().is_empty();
+                let is_clicked = draw_button(ui, "Add", ButtonKind::Main, is_ready);
+                let is_entered = draw_field(ui, &mut self.new_mac, "", false);
+                if is_clicked || (is_entered && is_ready) {
+                    added = Some(self.new_mac.parse::<Mac>());
+                }
+            });
+        });
+        if !state.can_add() {
+            draw_note(ui, OFF_NOTE);
+        }
+        match added {
+            Some(Ok(mac)) => self.add(mac),
+            Some(Err(error)) => self.message = Some((false, format!("{error}."))),
+            None => {}
+        }
+
+        if state.list.is_empty() {
+            return draw_note(ui, "The list is empty.");
+        }
+        let mut removed = None;
+        draw_group(ui, "In the list", |ui| {
+            for (index, mac) in state.list.iter().enumerate() {
+                if index > 0 {
+                    draw_separator(ui);
+                }
+                let device = state.devices.iter().find(|device| device.mac == *mac);
+                let name = device.map_or("Not connected now", device_name);
+                draw_row(ui, name, &mac.to_string(), |ui| {
+                    ui.push_id(mac, |ui| {
+                        if draw_button(ui, "Delete", ButtonKind::Normal, is_free) {
+                            removed = Some(*mac);
+                        }
+                    });
+                });
+            }
+        });
+        if let Some(mac) = removed {
+            self.remove(mac);
+        }
+    }
+
+    fn draw_connection(&mut self, ui: &mut Ui) {
+        let description = "The password is not saved. The program forgets it when it closes.";
+        self.draw_header(ui, "Connection", description);
+        if self.state.is_some() {
+            let mut leaves = false;
+            draw_group(ui, "Router", |ui| {
+                draw_row(ui, "D-Link DSL-224", &self.address, |ui| {
+                    let is_free = self.waiting.is_none();
+                    leaves = draw_button(ui, "Disconnect", ButtonKind::Normal, is_free);
+                });
+            });
+            if leaves {
+                self.worker.send(Request::Disconnect);
+                self.state = None;
+                self.message = None;
+            }
+            return;
+        }
+        let is_free = self.waiting.is_none();
+        let mut is_entered = false;
+        draw_group(ui, "Router", |ui| {
+            ui.add_enabled_ui(is_free, |ui| {
+                draw_row(ui, "Address", "On your home network", |ui| {
+                    is_entered |= draw_field(ui, &mut self.address, "192.168.1.1", false);
+                });
+                draw_separator(ui);
+                draw_row(ui, "User name", "The one of the router page", |ui| {
+                    is_entered |= draw_field(ui, &mut self.user, "admin", false);
+                });
+                draw_separator(ui);
+                draw_row(ui, "Password", "Not the one of the Wi-Fi", |ui| {
+                    is_entered |= draw_field(ui, &mut self.password, "", true);
+                });
+            });
+        });
+        ui.add_space(18.0);
+        let is_ready = is_free && !self.password.is_empty();
+        let is_clicked = ui
+            .with_layout(Layout::right_to_left(Align::Min), |ui| {
+                draw_button(ui, "Connect", ButtonKind::Main, is_ready)
+            })
+            .inner;
+        if is_clicked || (is_entered && is_ready) {
+            match parse_address(&self.address) {
+                Ok(address) => self.send(Request::Connect {
+                    address,
+                    user: self.user.clone(),
+                    password: self.password.clone(),
+                }),
+                Err(error) => self.message = Some((false, error.to_string())),
+            }
+        }
+    }
+
+    fn draw_not_connected(&mut self, ui: &mut Ui) {
+        ui.add_space(20.0);
+        if draw_button(ui, "Connect to the router", ButtonKind::Main, true) {
+            self.open(ui, Page::Connection);
+        }
+    }
+
+    fn draw_dialog(&mut self, ui: &Ui) {
+        let Some(dialog) = &self.dialog else { return };
+        let frame = Frame::new()
+            .fill(ui.visuals().window_fill)
+            .stroke(Stroke::new(1.0, theme::BORDER))
+            .corner_radius(14)
+            .inner_margin(22);
+        let modal = Modal::new(Id::unique("dialog")).frame(frame);
+        // Some(true) is yes.
+        let response = modal.show(ui.ctx(), |ui| {
+            ui.set_width(380.0);
+            let title = RichText::new(&dialog.title).font(theme::bold(18.0));
+            ui.label(title.color(theme::TEXT));
+            ui.add_space(6.0);
+            ui.label(RichText::new(&dialog.text).color(theme::MUTED));
+            ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
+                for device in &dialog.lost {
+                    draw_device_line(ui, device);
+                }
+            });
+            ui.add_space(16.0);
+            let mut answer = None;
+            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                if dialog.request.is_none() {
+                    if draw_button(ui, "OK", ButtonKind::Main, true) {
+                        answer = Some(false);
+                    }
+                    return;
+                }
+                if draw_button(ui, "Continue", ButtonKind::Main, true) {
+                    answer = Some(true);
+                }
+                if draw_button(ui, "Cancel", ButtonKind::Normal, true) {
+                    answer = Some(false);
+                }
+            });
+            answer
+        });
+        let answer = match response.inner {
+            None if response.should_close() => Some(false),
+            answer => answer,
+        };
+        if let Some(is_yes) = answer
+            && let Some(dialog) = self.dialog.take()
+            && let Some(request) = dialog.request
+            && is_yes
+        {
+            self.send(request);
+        }
+    }
+}
+
+const OFF_NOTE: &str = "The router takes new addresses only while the list is on. \
+                        Choose Allow listed or Deny listed on the page Access list first.";
+
+fn blocked(text: String) -> Dialog {
+    Dialog {
+        title: "Not changed".to_owned(),
+        text,
+        lost: Vec::new(),
+        request: None,
+    }
+}
+
+fn mode_name(mode: Mode) -> &'static str {
+    let mut modes = MODES.iter();
+    modes
+        .find(|(other, _)| *other == mode)
+        .map_or("", |(_, name)| name)
+}
+
+fn device_name(device: &Device) -> &str {
+    if device.name.is_empty() {
+        "Unknown device"
+    } else {
+        &device.name
+    }
+}
+
+fn device_details(device: &Device) -> String {
+    if device.ip.is_empty() {
+        device.mac.to_string()
+    } else {
+        format!("{}  ·  {}", device.ip, device.mac)
+    }
+}
+
+/// Draws one line of text at `left_center`, up to `width`. Names can be Arabic.
+fn draw_text(
+    ui: &Ui,
+    left_center: egui::Pos2,
+    width: f32,
+    text: &str,
+    font: FontId,
+    color: Color32,
+) {
+    let area = Rect::from_min_max(
+        left_center - vec2(0.0, 20.0),
+        left_center + vec2(width.max(0.0), 20.0),
+    );
+    let painter = ui.painter().with_clip_rect(area.intersect(ui.clip_rect()));
+    // What Inter has, and "·" and "…".
+    if text
+        .chars()
+        .all(|letter| letter < '\u{590}' || letter == '…')
+    {
+        painter.text(left_center, Align2::LEFT_CENTER, text, font, color);
+        return;
+    }
+    let line = arabic::layout(&painter, text, font.size, f32::INFINITY);
+    let right = left_center.x + line.width(&painter).min(width);
+    let top = left_center.y - line.height() / 2.0;
+    line.draw(&painter, pos2(right, top), color);
+}
+
+/// Draws a device in a dialog.
+fn draw_device_line(ui: &mut Ui, device: &Device) {
+    let size = vec2(ui.available_width(), 26.0);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let left = rect.left_center();
+    let name = device_name(device);
+    let half = rect.width() / 2.0;
+    draw_text(ui, left, half - 8.0, name, theme::bold(14.0), theme::TEXT);
+    let font = FontId::proportional(13.0);
+    let mac = device.mac.to_string();
+    draw_text(ui, left + vec2(half, 0.0), half, &mac, font, theme::MUTED);
+}
+
+fn draw_note(ui: &mut Ui, text: &str) {
+    ui.add_space(10.0);
+    ui.add(Label::new(RichText::new(text).size(13.0).color(theme::MUTED)).wrap());
+}
+
+/// Draws a button and returns whether it was clicked.
+fn draw_button(ui: &mut Ui, text: &str, kind: ButtonKind, is_enabled: bool) -> bool {
+    if !is_enabled {
+        ui.add_enabled(false, Button::new(text).min_size(vec2(82.0, 34.0)));
+        return false;
+    }
+    let font = theme::bold(14.0);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), font.clone(), theme::TEXT);
+    let size = vec2((galley.rect.width() + 32.0).max(82.0), 34.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let response = response.on_hover_cursor(CursorIcon::PointingHand);
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, text));
+    let color = theme::button(ui, rect, &response, kind);
+    let center = rect.center();
+    ui.painter()
+        .text(center, Align2::CENTER_CENTER, text, font, color);
+    if response.has_focus() {
+        let ring = Stroke::new(1.5, theme::TEXT);
+        ui.painter().rect_stroke(rect, 9, ring, StrokeKind::Inside);
+    }
+    response.clicked()
+}
+
+/// Draws a field for one line, and returns whether Enter was pressed in it.
+fn draw_field(ui: &mut Ui, text: &mut String, hint: &'static str, is_password: bool) -> bool {
+    let field = TextEdit::singleline(text)
+        .hint_text(hint)
+        .password(is_password)
+        .char_limit(200)
+        .margin(vec2(10.0, 8.0))
+        .desired_width(220.0);
+    let response = ui.add(field);
+    response.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter))
+}
+
+/// Draws a titled card around the rows that `add_rows` draws.
+fn draw_group(ui: &mut Ui, title: &str, add_rows: impl FnOnce(&mut Ui)) {
+    ui.add_space(20.0);
+    let title = RichText::new(title).font(theme::bold(13.5));
+    ui.label(title.color(theme::MUTED));
+    ui.add_space(4.0);
+    Frame::new()
+        .fill(theme::PANEL)
+        .stroke(Stroke::new(1.0, theme::PANEL_BORDER))
+        .corner_radius(14)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 0.0;
+            add_rows(ui);
+        });
+}
+
+/// Draws a name and its description on the left, and a control on the right.
+fn draw_row(ui: &mut Ui, title: &str, description: &str, add_control: impl FnOnce(&mut Ui)) {
+    let size = vec2(ui.available_width(), ROW_HEIGHT);
+    let (row, _) = ui.allocate_exact_size(size, Sense::hover());
+    let inside = row.shrink2(vec2(ROW_PADDING, 0.0));
+    let middle = inside.left_center();
+    let width = inside.width() - CONTROL_WIDTH;
+    for (offset, text, font, color) in [
+        (-10.0, title, theme::bold(15.0), theme::TEXT),
+        (11.0, description, FontId::proportional(13.0), theme::MUTED),
+    ] {
+        draw_text(ui, middle + vec2(0.0, offset), width, text, font, color);
+    }
+    let layout = Layout::right_to_left(Align::Center);
+    ui.scope_builder(UiBuilder::new().max_rect(inside).layout(layout), |ui| {
+        ui.spacing_mut().item_spacing.x = 12.0;
+        add_control(ui);
+    });
+}
+
+fn draw_separator(ui: &mut Ui) {
+    let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+    let color = theme::PANEL_BORDER.gamma_multiply(0.7);
+    ui.painter().rect_filled(line, 0, color);
+}
+
+/// Marks what is chosen in a list, with the accent color.
+fn draw_mark(ui: &Ui, rect: Rect) {
+    let accent = theme::accent(ui);
+    let border = Stroke::new(1.0, accent.gamma_multiply(0.55));
+    let fill = accent.gamma_multiply(0.26);
+    ui.painter().rect(rect, 9, fill, border, StrokeKind::Inside);
+}
+
+/// Draws the modes next to each other. The mark slides to the one that the router uses.
+fn draw_modes(ui: &mut Ui, mode: &mut Mode) {
+    const WIDTH: f32 = 92.0;
+    let size = vec2(WIDTH * MODES.len() as f32 + 6.0, 34.0);
+    let (area, _) = ui.allocate_exact_size(size, Sense::hover());
+    let border = Stroke::new(1.0, theme::PANEL_BORDER);
+    ui.painter()
+        .rect(area, 10, theme::PANEL, border, StrokeKind::Inside);
+    let part = |index: f32| {
+        let left_top = area.min + vec2(3.0 + index * WIDTH, 3.0);
+        Rect::from_min_size(left_top, vec2(WIDTH, 28.0))
+    };
+    let index = MODES.iter().position(|(other, _)| other == mode);
+    let id = ui.scope_id().with("mode");
+    let index = theme::glide(ui.ctx(), id, index.unwrap_or(0) as f32);
+    draw_mark(ui, part(index));
+    for (index, (option, name)) in MODES.into_iter().enumerate() {
+        let rect = part(index as f32);
+        let response = ui
+            .interact(rect, ui.scope_id().with(name), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        let is_chosen = option == *mode;
+        response.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, is_chosen, name));
+        if response.has_focus() {
+            let ring = Stroke::new(1.5, theme::TEXT);
+            ui.painter().rect_stroke(rect, 9, ring, StrokeKind::Inside);
+        }
+        let color = if is_chosen || response.hovered() {
+            theme::TEXT
+        } else {
+            theme::MUTED
+        };
+        let (center, font) = (rect.center(), FontId::proportional(13.0));
+        ui.painter()
+            .text(center, Align2::CENTER_CENTER, name, font, color);
+        if response.clicked() {
+            *mode = option;
+        }
+    }
+}
+
+fn is_maximized(ui: &Ui) -> bool {
+    ui.input(|input| input.viewport().maximized == Some(true))
+}
+
+/// Moves the window with the strip `title`. Windows does the moving, so it also snaps.
+fn move_window(ui: &Ui, title: Rect) {
+    let strip = ui.interact(title, Id::unique("title"), Sense::CLICK | Sense::DRAG);
+    if strip.double_clicked() {
+        ui.send_viewport_cmd(ViewportCommand::Maximized(!is_maximized(ui)));
+    } else if strip.drag_started_by(PointerButton::Primary) {
+        ui.send_viewport_cmd(ViewportCommand::StartDrag);
+    }
+}
+
+/// Draws the buttons at the top right. As in other programs, Tab does not reach them.
+fn draw_window_buttons(ui: &Ui, window: Rect) {
+    const SIZE: Vec2 = vec2(40.0, 32.0);
+    let is_maximized = is_maximized(ui);
+    let (resize_icon, resize_name) = if is_maximized {
+        ("\u{e1ca}", "Restore")
+    } else {
+        ("\u{e45e}", "Maximize")
+    };
+    let mut right_top = window.right_top() + vec2(-8.0, 8.0);
+    for (icon, name, kind, command) in [
+        (
+            "\u{e4f6}",
+            "Close",
+            ButtonKind::Close,
+            ViewportCommand::Close,
+        ),
+        (
+            resize_icon,
+            resize_name,
+            ButtonKind::Flat,
+            ViewportCommand::Maximized(!is_maximized),
+        ),
+        (
+            "\u{e32a}",
+            "Minimize",
+            ButtonKind::Flat,
+            ViewportCommand::Minimized(true),
+        ),
+    ] {
+        let rect = Rect::from_min_size(right_top - vec2(SIZE.x, 0.0), SIZE);
+        right_top.x -= SIZE.x + 2.0;
+        let button = ui.interact(rect, Id::unique("window button").with(icon), Sense::CLICK);
+        button.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
+        let color = theme::button(ui, rect, &button, kind);
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            icon,
+            theme::icon(15.0),
+            color,
+        );
+        if button.on_hover_text(name).clicked() {
+            ui.send_viewport_cmd(command);
+        }
+    }
+}
+
+/// Lets the mouse resize the window at its edges and corners.
+fn resize_window(ui: &Ui, window: Rect) {
+    if is_maximized(ui) {
+        return;
+    }
+    let inside = window.shrink(EDGE);
+    let edge = |x: Rangef, y: Rangef| Rect::from_x_y_ranges(x, y);
+    let left = Rangef::new(window.left(), inside.left());
+    let right = Rangef::new(inside.right(), window.right());
+    let top = Rangef::new(window.top(), inside.top());
+    let bottom = Rangef::new(inside.bottom(), window.bottom());
+    let (width, height) = (inside.x_range(), inside.y_range());
+    for (rect, direction, cursor) in [
+        (
+            edge(width, top),
+            ResizeDirection::North,
+            CursorIcon::ResizeNorth,
+        ),
+        (
+            edge(width, bottom),
+            ResizeDirection::South,
+            CursorIcon::ResizeSouth,
+        ),
+        (
+            edge(left, height),
+            ResizeDirection::West,
+            CursorIcon::ResizeWest,
+        ),
+        (
+            edge(right, height),
+            ResizeDirection::East,
+            CursorIcon::ResizeEast,
+        ),
+        (
+            edge(left, top),
+            ResizeDirection::NorthWest,
+            CursorIcon::ResizeNorthWest,
+        ),
+        (
+            edge(right, top),
+            ResizeDirection::NorthEast,
+            CursorIcon::ResizeNorthEast,
+        ),
+        (
+            edge(left, bottom),
+            ResizeDirection::SouthWest,
+            CursorIcon::ResizeSouthWest,
+        ),
+        (
+            edge(right, bottom),
+            ResizeDirection::SouthEast,
+            CursorIcon::ResizeSouthEast,
+        ),
+    ] {
+        let id = Id::unique("edge").with(direction as u8);
+        let edge = ui.interact(rect, id, Sense::DRAG).on_hover_cursor(cursor);
+        if edge.drag_started_by(PointerButton::Primary) {
+            ui.send_viewport_cmd(ViewportCommand::BeginResize(direction));
+        }
+    }
+}
+
+/// Draws one line of the sidebar and returns whether it was clicked.
+fn draw_page_button(ui: &mut Ui, icon: &str, name: &str, chosen: bool) -> bool {
+    let size = vec2(ui.available_width(), PAGE_BUTTON_HEIGHT);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let response = response.on_hover_cursor(CursorIcon::PointingHand);
+    let painter = ui.painter();
+    let hover = response.hovered() && !chosen;
+    let hover = ui.ctx().animate_bool(response.id.with("hover"), hover);
+    painter.rect_filled(rect, 9, theme::PANEL.gamma_multiply(hover));
+    if response.has_focus() {
+        let ring = Stroke::new(1.5, theme::accent(ui));
+        painter.rect_stroke(rect, 9, ring, StrokeKind::Inside);
+    }
+    let color = theme::MUTED.lerp_to_gamma(theme::TEXT, if chosen { 1.0 } else { hover });
+    let icon_color = if chosen { theme::TEXT } else { color };
+    let middle = rect.left_center();
+    painter.text(
+        middle + vec2(12.0, 0.0),
+        Align2::LEFT_CENTER,
+        icon,
+        theme::icon(19.0),
+        icon_color,
+    );
+    painter.text(
+        middle + vec2(44.0, 0.0),
+        Align2::LEFT_CENTER,
+        name,
+        theme::bold(14.5),
+        color,
+    );
+    response.clicked()
+}

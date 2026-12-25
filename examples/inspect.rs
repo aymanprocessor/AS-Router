@@ -40,7 +40,11 @@ fn main() -> Result<()> {
         for row in page::rows(&html) {
             // The row of a device can hold its name.
             let has_device = row.cells.iter().any(|cell| cell.parse::<Mac>().is_ok());
-            let cells: Vec<_> = row.cells.iter().map(|cell| shape(cell, has_device)).collect();
+            let cells: Vec<_> = row
+                .cells
+                .iter()
+                .map(|cell| shape(cell, has_device))
+                .collect();
             let fields: Vec<_> = row.fields.iter().map(|field| &field.name).collect();
             println!("row {cells:?} {fields:?}");
         }
@@ -67,7 +71,8 @@ fn main() -> Result<()> {
 
 /// Keeps titles, and hides what has a digit or is not English.
 fn shape(cell: &str, has_device: bool) -> String {
-    let is_title = !has_device && cell.is_ascii() && !cell.contains(|letter: char| letter.is_ascii_digit());
+    let is_title =
+        !has_device && cell.is_ascii() && !cell.contains(|letter: char| letter.is_ascii_digit());
     if cell.parse::<Mac>().is_ok() {
         "<mac>".to_owned()
     } else if cell.parse::<std::net::Ipv4Addr>().is_ok() {
