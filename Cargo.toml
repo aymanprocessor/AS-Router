@@ -9,3 +9,4 @@ name = "router_mac"
 [dependencies]
 anyhow = "1.0.105"
 ureq = { version = "3.6.0", default-features = false }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_System_Console"] }

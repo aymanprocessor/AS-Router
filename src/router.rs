@@ -248,6 +248,11 @@ impl Router {
         Err(RouterError::NotConfirmed)
     }
 
+    /// The HTML of a page, for `examples/inspect.rs`.
+    pub fn page(&self, name: &str) -> Result<String> {
+        self.get(name)
+    }
+
     fn get(&self, page: &str) -> Result<String> {
         let request = self
             .agent
