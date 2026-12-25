@@ -1,0 +1,10 @@
+[package]
+name = "router-mac"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "router_mac"
+
+[dependencies]
+anyhow = "1.0.105"
