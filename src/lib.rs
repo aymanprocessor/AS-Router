@@ -4,6 +4,7 @@ pub mod about;
 pub mod allow;
 pub mod arabic;
 pub mod guard;
+pub mod installed;
 pub mod login;
 pub mod mac;
 pub mod names;

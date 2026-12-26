@@ -2,6 +2,7 @@
 # The workflow runs this. It needs rsign (cargo install rsign2) and the secret key.
 param(
     [Parameter(Mandatory)] [string] $Program,
+    [Parameter(Mandatory)] [string] $Setup,
     [Parameter(Mandatory)] [string] $SecretKey
 )
 $ErrorActionPreference = 'Stop'
@@ -22,6 +23,7 @@ if (-not $part.Success) { throw "docs/RELEASE_NOTES.md says nothing about $versi
 
 New-Item -ItemType Directory out -Force | Out-Null
 Copy-Item $Program out/as-router.exe
+Copy-Item $Setup out/AS-Router-Setup.exe
 $comment = "AS Router $version"
 rsign sign -W -s $SecretKey -x out/signature -t $comment out/as-router.exe
 # Fails when the program would refuse this update.
@@ -33,7 +35,9 @@ rsign verify -P $publicKey -x out/signature out/as-router.exe
     signature = (Get-Content out/signature -Raw).Trim()
 } | ConvertTo-Json | Set-Content out/latest.json
 Remove-Item out/signature
-$hash = (Get-FileHash out/as-router.exe).Hash.ToLower()
+$hashes = 'as-router.exe', 'AS-Router-Setup.exe' | ForEach-Object {
+    "$((Get-FileHash out/$_).Hash.ToLower())  $_`n"
+}
 # With "\n" alone, because `sha256sum -c` does not accept the line ends of Windows.
-"$hash  as-router.exe`n" | Set-Content out/SHA256SUMS.txt -NoNewline
+-join $hashes | Set-Content out/SHA256SUMS.txt -NoNewline
 $part.Groups[1].Value.Trim() | Set-Content out/notes.md

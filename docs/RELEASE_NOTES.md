@@ -2,6 +2,12 @@
 
 The workflow puts the part about a version on its release page.
 
+## 0.1.1
+
+- `AS-Router-Setup.exe` installs the program for your Windows account, in Arabic or English. It adds
+  the program to the Start menu, and Windows can uninstall it. No administrator is needed.
+- `as-router.exe` still works without being installed. Both update themselves in the same way.
+
 ## 0.1.0
 
 The first release. AS Router manages the Wi-Fi access list of a D-Link DSL-224 router from Windows,

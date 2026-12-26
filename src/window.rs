@@ -19,6 +19,7 @@ use crate::about::About;
 use crate::allow::{Outcome, Plan, Step};
 use crate::arabic;
 use crate::guard::{self, Verdict};
+use crate::installed;
 use crate::login::{self, Login};
 use crate::mac::Mac;
 use crate::names::{MAX_LENGTH, Names};
@@ -109,6 +110,7 @@ pub fn show(page: Page) -> Result<()> {
             thread::spawn(|| {
                 thread::sleep(Duration::from_secs(5));
                 update::remove_old();
+                installed::show_version();
             });
             match Names::load_default() {
                 Ok(names) => window.names = names,

@@ -5,8 +5,10 @@
 A Windows program that manages the Wi-Fi access list of a D-Link DSL-224 router, without opening the
 router's web page.
 
-**[Download the latest version](https://github.com/aymanprocessor/AS-Router/releases/latest)**: a
-single file, `as-router.exe`. Nothing has to be installed.
+**[Download the latest version](https://github.com/aymanprocessor/AS-Router/releases/latest)**:
+
+- `AS-Router-Setup.exe` installs it for your Windows account, in Arabic or English.
+- `as-router.exe` is the program alone, and runs without being installed.
 
 It changes the page *Advanced Wireless > Access Control* of the router. That page controls Wi-Fi
 devices only, not the ones connected by cable.
@@ -39,6 +41,9 @@ cargo test                       # uses a fake router, never a real one
 cargo run --example fake_router  # a fake router for trying the window
 cargo run --example inspect -- 192.168.1.1 admin   # shows how the router's pages are built, changes nothing
 ```
+
+The setup needs [Inno Setup 6](https://jrsoftware.org/isinfo.php):
+`ISCC scripts\setup.iss /Oout`.
 
 If the path of the project is long and the linker fails with LNK1104, set `CARGO_TARGET_DIR` to a
 short folder.

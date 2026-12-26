@@ -33,10 +33,14 @@ jobs:
       # On a router that exists only in the tests.
       - run: cargo test --locked
       - run: cargo build --locked --release
+      # Inno Setup is part of the image of the runner.
+      - run: "& 'C:/Program Files (x86)/Inno Setup 6/ISCC.exe' /Qp /Otarget/release scripts/setup.iss"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: program
-          path: target/release/as-router.exe
+          path: |
+            target/release/as-router.exe
+            target/release/AS-Router-Setup.exe
           if-no-files-found: error
 
   # In its own job, so that the code of the build never runs next to the secret key.
@@ -64,7 +68,7 @@ jobs:
           $key = Join-Path $env:RUNNER_TEMP 'update.key'
           try {
             Set-Content $key $env:UPDATE_KEY
-            ./scripts/release.ps1 -Program built/as-router.exe -SecretKey $key
+            ./scripts/release.ps1 -Program built/as-router.exe -Setup built/AS-Router-Setup.exe -SecretKey $key
           } finally {
             Remove-Item $key -ErrorAction SilentlyContinue
           }
@@ -73,4 +77,4 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create $env:GITHUB_REF_NAME --verify-tag --title "AS Router $($env:GITHUB_REF_NAME.TrimStart('v'))" --notes-file out/notes.md out/as-router.exe out/latest.json out/SHA256SUMS.txt
+          gh release create $env:GITHUB_REF_NAME --verify-tag --title "AS Router $($env:GITHUB_REF_NAME.TrimStart('v'))" --notes-file out/notes.md out/AS-Router-Setup.exe out/as-router.exe out/latest.json out/SHA256SUMS.txt
